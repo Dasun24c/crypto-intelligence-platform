@@ -246,6 +246,10 @@ const UNKNOWN_ERROR = 'An unknown error occurred while processing the request.';
 const TIMEOUT_1007 =
   'Timeout waiting for response from backend server. Send status unknown; execution status unknown.';
 const SERVER_BUSY = 'Server is currently overloaded with other requests. Please try again in a few minutes.';
+/** The WebSocket API's answer to a request id it cannot echo; the venue then closes the connection (1008). */
+const BAD_REQUEST_ID =
+  "Invalid 'id' in JSON request; expected an integer, a string matching '^[a-zA-Z0-9-_]{1,36}$', or null.";
+const REQUEST_ID = /^[A-Za-z0-9_-]{1,36}$/;
 
 /** An answer in Binance's error form: HTTP status plus `{code, msg}`. */
 class ApiError extends Error {
@@ -2163,6 +2167,19 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
       apiKey: c.apiKey ?? (typeof params.apiKey === 'string' ? params.apiKey : null),
       status: 0,
     };
+    // As the venue does (seen 2026-11-22): an id it cannot echo is refused with id null, then the
+    // connection is closed as a policy violation.
+    const goodId =
+      m.id === undefined ||
+      m.id === null ||
+      Number.isInteger(m.id) ||
+      (typeof m.id === 'string' && REQUEST_ID.test(m.id));
+    if (!goodId) {
+      sendWs(c.ws, { id: null, status: 400, error: { code: -1135, msg: BAD_REQUEST_ID } });
+      finish(rec, 400);
+      c.ws.close(1008, 'disconnected');
+      return;
+    }
     let status = 200;
     let answer: Record<string, unknown>;
     try {

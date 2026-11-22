@@ -726,6 +726,26 @@ describe('Binance Spot Test Network stand-in', () => {
     c.ws.close();
   });
 
+  it('refuses a request id it cannot echo (a dot in it) with -1135, then closes the connection (1008), as the venue does', async () => {
+    // Integer ids and 1–36 of [A-Za-z0-9_-] are answered as usual.
+    const ok = await connectApi();
+    for (const id of [7, 'session-logon-1', 'a_b-C9'.padEnd(36, 'x')]) {
+      const answer = new Promise<any>((resolve) =>
+        ok.ws.once('message', (d) => resolve(JSON.parse(text(d)))),
+      );
+      ok.ws.send(JSON.stringify({ id, method: 'ping' }));
+      expect(await answer).toMatchObject({ id, status: 200 });
+    }
+    ok.ws.close();
+    for (const id of ['session.logon-1', 'x'.repeat(37), '', 1.5]) {
+      const c = await connectApi();
+      const answer = new Promise<any>((resolve) => c.ws.once('message', (d) => resolve(JSON.parse(text(d)))));
+      c.ws.send(JSON.stringify({ id, method: 'ping' }));
+      expect(await answer).toMatchObject({ id: null, status: 400, error: { code: -1135 } });
+      expect(await c.closed).toBe(1008);
+    }
+  });
+
   it('answers the 51st order in 10 s with 429 -1015 and Retry-After, records it, and does not process it', async () => {
     const burst = register(sim);
     // Just after a 10-second boundary, so the burst sits in one window.

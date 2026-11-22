@@ -88,12 +88,43 @@ export interface UserStreamHandlers {
 
 const REQUEST_TIMEOUT_MS = 8_000;
 
+/**
+ * The venue's rule for a request's id: an integer, or 1–36 letters, digits, `-` or `_`. Anything else
+ * (a dot, say) is refused with -1135 and the connection closed (1008).
+ */
+export const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,36}$/;
+
+/** A request's id: the method's name in the allowed characters, then a counter (`session-logon-1`). */
+export function requestId(method: string, seq: number): string {
+  const tail = `-${seq}`;
+  return method.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 36 - tail.length) + tail;
+}
+
+/**
+ * How a closed connection is told: the close code, and the venue's reason when it gave one (one line,
+ * at most 120 characters), so a refusal like a policy violation (1008) says what the venue objected to.
+ */
+export function closedText(code: number, reason?: Buffer | string): string {
+  const text = (Buffer.isBuffer(reason) ? reason.toString('utf8') : (reason ?? ''))
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  return text ? `closed (${code}: ${text})` : `closed (${code})`;
+}
+
 /** A user's signed-in WebSocket API connection, subscribed to their user-data stream. */
 export class UserStream {
   private ws: WebSocket | null = null;
   private seq = 0;
-  private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    string,
+    { method: string; resolve: (v: unknown) => void; reject: (e: Error) => void }
+  >();
+  /** The venue's last answer that matched no request (it could not read the id), told on close. */
+  private unmatched: string | null = null;
   private ended = false;
+  private endReason: string | null = null;
 
   constructor(
     private readonly url: string,
@@ -112,7 +143,7 @@ export class UserStream {
     });
     this.ws = ws;
     ws.on('message', (data) => this.onMessage(rawText(data)));
-    ws.on('close', (code) => this.end(`closed (${code})`));
+    ws.on('close', (code, reason) => this.end(closedText(code, reason)));
     ws.on('error', (err) => this.end(err.message));
     await new Promise<void>((resolve, reject) => {
       const fail = (err: Error) => reject(err);
@@ -142,9 +173,15 @@ export class UserStream {
     this.pending.clear();
   }
 
-  private end(reason: string): void {
+  private end(cause: string): void {
     if (this.ended) return;
     this.ended = true;
+    const during = [...this.pending.values()].map((p) => p.method);
+    const reason =
+      cause +
+      (during.length ? ` during ${during.join(', ')}` : '') +
+      (this.unmatched ? `; the venue said: ${this.unmatched}` : '');
+    this.endReason = reason;
     for (const p of this.pending.values()) p.reject(new Error(reason));
     this.pending.clear();
     this.handlers.closed(reason);
@@ -152,14 +189,16 @@ export class UserStream {
 
   private call(method: string, params: Record<string, unknown>): Promise<unknown> {
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('not connected'));
-    const id = `${method}-${++this.seq}`;
+    if (!ws || ws.readyState !== WebSocket.OPEN)
+      return Promise.reject(new Error(this.endReason ?? 'not connected'));
+    const id = requestId(method, ++this.seq);
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`${method}: no answer`));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, {
+        method,
         resolve: (v) => {
           clearTimeout(timer);
           resolve(v);
@@ -196,9 +235,13 @@ export class UserStream {
       return;
     }
     const res = ResponseSchema.safeParse(msg);
-    if (!res.success || res.data.id === null) return;
-    const p = this.pending.get(String(res.data.id));
-    if (!p) return;
+    if (!res.success) return;
+    const p = res.data.id === null ? undefined : this.pending.get(String(res.data.id));
+    if (!p) {
+      const e = res.data.error;
+      if (e) this.unmatched = `${e.msg.slice(0, 160)} (${e.code})`;
+      return;
+    }
     this.pending.delete(String(res.data.id));
     if (res.data.status === 200) p.resolve(res.data.result);
     else

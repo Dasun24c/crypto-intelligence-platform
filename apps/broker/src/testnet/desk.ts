@@ -411,8 +411,12 @@ export class TestnetDesk {
         await this.keyRefused(s, `The test network refused this key: ${err.venueMessage}`);
         return;
       }
+      const text = err instanceof Error ? err.message : String(err);
+      // Told once per kind of failure, not on every retry.
+      if (text !== s.lastError)
+        this.o.log.warn({ userId: s.userId, err: text }, 'a test-network sign-in failed; retrying');
       s.state = 'disconnected';
-      s.lastError = err instanceof Error ? err.message : String(err);
+      s.lastError = text;
       s.lostAt ??= this.now();
       await this.publishStatus(s.userId);
       this.retry(s);
@@ -430,6 +434,7 @@ export class TestnetDesk {
 
   private onClosed(s: Session, stream: UserStream, reason: string): void {
     if (s.closed || s.stream !== stream) return;
+    this.o.log.warn({ userId: s.userId, err: reason }, 'a test-network connection ended; reconnecting');
     s.stream = null;
     s.state = 'disconnected';
     s.lastError = reason;

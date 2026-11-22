@@ -168,12 +168,18 @@ On the local stack (2026-11-22, UTC):
 - **05:25–05:34**: every spec on the live stack: 30 passed, 14 skipped by design (Phase 15's seven without the key, Phase 16's five while your automatic trading is on, the two frame-rate measurements), and 1 failed: Phase 12's axe check found the alerts bell's name not matching its badge (finding 1). Fixed; the web container rebuilt at 05:35, and the Phase 12 spec passed 3 of 3.
 - **05:36–05:59**: a second, local copy of CI's replay stack beside the live one (its own project, ports and database; the test network's stand-in as the `testnet-sim` service), for the stand-in end-to-end runs. Its admin spec overwrote the live test admin's authenticator file (finding 2), repaired at 05:41. Final run there: **24 passed** (the admin spec on a second run, after the 30-second code step it had just used), 22 skipped by design; Phase 15's seven tests passed. The copy was removed afterwards; the live stack kept running throughout.
 - **06:09**: the stack rebuilt with the final broker (finding 7): healthy; your automatic trading still on (version 6).
-- **Nothing has connected to Binance's test network**: no API key has been entered.
+- **Nothing had connected to Binance's test network yet**: no API key had been entered.
 
 - **06:10–06:19**: `pnpm verify`, then every integration suite: all pass (see Tests and coverage).
 - **06:13:36**: you made your own analyst's test-network key pair on the page (`testnet_key.created`, from your browser).
 - **06:19–06:31**: every spec on the live stack, final: 32 passed, 14 skipped by design, none failed.
 - **Your accounts**: the only audit events by your three accounts since the deploy are your own two above. The tests sign in only as the `e2e-*` accounts. Your analyst's automatic trading is on (version 6), as you set it at 05:16:52.
+
+After acceptance:
+
+- **06:46:16**: you entered your analyst's API key on the page (`testnet_key.api_key_entered`), and the broker made the platform's first connection to Binance's test network. Its REST API and market streams answered, but its WebSocket API refused every sign-in and closed the connection (1008), and the broker retried every 30 s without saying why (finding 8).
+- **07:00–07:01**: the stack rebuilt with the fix (`docker compose up --build --wait`): healthy; your automatic trading still on (version 6).
+- **07:01:07**: your analyst signed in to the test network: the key verified, the user-data stream connected and reconciled.
 
 ## Found by verification and fixed
 
@@ -185,6 +191,7 @@ On the local stack (2026-11-22, UTC):
 | 4 | Asking the test network for the four pairs together fails as a whole if it stops listing one of them (`-1121`) (found while checking the adapter against Binance's documentation, before any connection) | The desk would never connect | It then asks for each pair alone and leaves out the unlisted ones |
 | 5 | The narrowed no-trading check failed on the adapter's own tests, which name the production addresses they refuse, and on two tests using the test network's site as a sample (found by `pnpm verify`) | The build failed | The refusal tests build those addresses from parts; the desk's integration test moved into the adapter's test folder; the samples use a neutral address. The check itself is unchanged |
 | 6 | The database's migration test lists every migration, and not 0017 (found by the integration run) | The integration run failed | Added |
+| 8 | The WebSocket API's request ids (`session.logon-1`) contained a dot. The venue refuses such an id (`-1135`: "expected an integer, a string matching `^[a-zA-Z0-9-_]{1,36}$`, or null") and closes the connection (1008, "disconnected"); the stand-in took any id (found after acceptance, by your analyst's first sign-in) | Nobody could sign in to the test network's WebSocket API, so no key could be verified; the broker logged nothing and kept retrying | Ids keep to the venue's rule (`session-logon-1`); a close now carries the venue's reason, the request in flight and any answer that matched no request, and the desk logs each new kind of failure; the stand-in enforces the rule as the venue does; three unit tests and one integration test (with the old ids, the desk's integration test fails: the key is never verified) |
 | 7 | After a reset, the account's reset time and the message to the user were written only after the balances had been read again (found by the final integration run, where the test read the account in between) | The notice could trail the orders marked "Reset by the venue" by a request | The reset is recorded, and the user told, before the balances are read; the test waits for it |
 
 My new tests needed corrections, none a product defect: the desk's test read the audit log before the delayed reconciliation had run (the user-data stream had already reported the fill); three end-to-end text matches found both the visible notice and its screen-reader announcement; and the restart test's buy rested below the stand-in's market makers, so its seller never reached it. While reviewing, the live "partly filled" step was also changed to take the best ask's level rather than to sell into the analyst's own resting buy, which the venue's self-trade prevention may stop.
