@@ -21,6 +21,8 @@ apps/desktop/src-tauri/gen/
 .secrets/
 # The jobs service's own secrets (the Grok key, ADR 023)
 .secrets-jobs/
+# The broker's own secrets (the test network's sealing key, ADR 027)
+.secrets-broker/
 
 .DS_Store
 Thumbs.db

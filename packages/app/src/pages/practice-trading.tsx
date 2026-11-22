@@ -39,6 +39,7 @@ import {
 import { ApiError } from '../api/client.js';
 import { useInstruments } from '../api/queries.js';
 import { PracticeBanner } from '../components/practice-banner.js';
+import { PracticeTabs } from '../components/practice-tabs.js';
 import { AutomaticTradingCard } from './practice-automatic.js';
 import { formatDecimal, stepDecimals } from '../lib/decimal.js';
 import { formatInstant } from '../lib/format.js';
@@ -149,6 +150,7 @@ export function PracticeTradingPage() {
     <div className="max-w-6xl space-y-6 border-t-4 border-practice pt-4" data-practice="">
       <header className="space-y-2">
         <h1 className="text-xl font-semibold">Practice Trading</h1>
+        <PracticeTabs />
         <PracticeBanner />
         <p className="text-sm text-fg-muted">
           Buy and sell with practice balances. Orders are simulated inside the platform and fill from the

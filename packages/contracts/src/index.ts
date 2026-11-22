@@ -11,6 +11,7 @@ export * from './smc.js';
 export * from './calendar.js';
 export * from './alerts.js';
 export * from './practice.js';
+export * from './testnet.js';
 export * from './ai.js';
 export * from './activity.js';
 export * from './whales.js';

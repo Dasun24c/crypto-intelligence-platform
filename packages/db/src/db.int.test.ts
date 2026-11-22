@@ -63,6 +63,7 @@ describe('migrations', () => {
       '0014_ai',
       '0015_onchain',
       '0016_replay_settings',
+      '0017_testnet',
     ]);
     const again = await migrateToLatest(owner);
     expect(again.error).toBeUndefined();

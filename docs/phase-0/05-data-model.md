@@ -854,3 +854,15 @@ CREATE TABLE trading.ledger (
 > - `trading.auto_days`: per account and UTC day (`YYYY-MM-DD` text), the automatic buys placed (refused ones included) and the realized result of the automatic trades closed, for the limits and the "today" figures.
 > - `trading.orders.source` gains `auto`; `trading.journal` gains the kinds `setup` and `strategy` and a `decisions` column (the auto-trader's digest lines); `trading.broker_state` gains `setups_cursor`.
 > - **Grants and policies**: `svc_api` inserts strategies and updates their rules, switch and version, and reads the decisions and days. `svc_broker` reads strategies and updates only `paused_until`; it inserts decisions, writes days, and may now insert orders, but row-level security allows only `source = 'auto'`, status `new`, nothing filled or held, for a user with a strategy row. The policy does not look at `enabled`: the broker applies the switch in order with its other inputs (ADR 022). The api's insert policy now refuses `source = 'auto'`. The analyzer and jobs services still have no access to `trading`.
+
+## 11. `trading`: the test network (Phase 15)
+
+Migration 0017 ([ADR 027](../adr/027-exchange-test-networks.md)).
+
+- `trading.testnet_keys`: one row per user: `key_id` (a new one when the pair is replaced), `public_key` (PEM), `private_key_sealed` and `api_key_sealed` (sealed to the broker's key), `api_key_fingerprint` (`sha256:` and 12 hex), `status` (`created`, `registered`, `verified`, `rejected`), `status_reason`, `can_trade`, `verified_at`.
+- `trading.testnet_orders`: the users' orders; the id is also the venue's client order id. `client_order_id` (the client's idempotency key, unique per user), `symbol`, `side`, `type` (`market`, `limit`), `quantity`, `limit_price`, `value_estimate`, `status` (`new`, `sending`, `unknown`, `open`, `partially_filled`, `filled`, `cancelled`, `expired`, `rejected`, `refused`, `not_placed`, `reset`), `refusal_reason`, `venue_error`, `venue_order_id`, `venue_status`, `executed_quantity`, `cumulative_quote`, `cancel_requested_at`, `sent_at`, `venue_updated_at`, `check_result` (the last comparison with the venue).
+- `trading.testnet_fills`: keyed by order and venue trade id: price, quantity, quote quantity, commission and its asset, maker, time, and `source` (`response`, `stream`, `reconcile`).
+- `trading.testnet_accounts`: the venue's balances of the pairs' assets per user, `can_trade`, `commission`, `reset_detected_at`.
+- `trading.testnet_controls`: the kill switch (one row). `trading.broker_state.testnet_cursor`: the desk's position in `testnet:commands`.
+- **Grants and policies**: `svc_api` inserts keys and orders (row-level security: orders only as `new` or `refused`, with nothing executed and no venue state), reads every column of the keys except the two sealed ones, and switches the kill switch. `svc_broker` reads everything and writes the orders' venue state, fills, accounts and the keys' verdict. The analyzer and jobs services have no access.
+- The limits are `app.settings` key `testnet` (`{ limits }`; defaults 100 USDT, 5 orders, 200 USDT).

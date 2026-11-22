@@ -252,6 +252,32 @@ Roles: **V** viewer, **A** analyst, **Ad** admin. Every endpoint needs authentic
 > - Every change appends a `strategy` command (`stop_auto` for the stop) to `practice:commands`. Automatic orders appear in the order history with `source: 'auto'`; the broker audits each as `practice_order.placed` (actor `system`, with the strategy, its version, the setup and the run), and a pause as `practice_auto.paused`. Order keys starting `auto:` are kept for automatic orders (`400` otherwise).
 > - The `practice` channel carries `practice.automatic`: `{ event: 'decision', decision }`, `{ event: 'paused', at, until, result, asset }` or `{ event: 'stopped', cancelled }`. Two alert kinds read it: `practice_auto_order` (a buy placed) and `practice_auto_paused`.
 
+### Test network (Phase 15)
+
+All need `practice.own` (every role) and reach only the caller's own key, orders and balances ([ADR 027](../adr/027-exchange-test-networks.md)). Nothing here contacts the venue: the broker does.
+
+| Method | Path | Role | Returns |
+|---|---|---|---|
+| GET | `/testnet` | V (own) | `TestnetOverview`: the venue's state (from the broker), the user's key (public half only), the connection, the kill switch and the limits |
+| POST | `/testnet/key` | V (own) | `{replace?}`: `201 TestnetKey` (a new pair; `200` with the existing one); `409` when replacing while orders are open; `503` without the broker's sealing key |
+| PUT | `/testnet/key/api-key` | V (own) | `{apiKey}`: `200 TestnetKey` once the broker signed in (verified or refused), `202` while it has not; the API key is never returned |
+| DELETE | `/testnet/key` | V (own) | `204`; `409` while orders are open |
+| GET | `/testnet/pairs`, `/testnet/book/{symbol}` | V (own) | The test network's pairs with their rules; a pair's book there (its own prices) |
+| GET | `/testnet/account` | V (own) | `TestnetAccount`: balances, commission, today's loss, open orders, a reset noticed |
+| POST | `/testnet/sync` | V (own) | `202`: the broker reconciles the user's orders and balances now |
+| GET | `/testnet/orders?status=open or all&cursor` | V (own) | `Page<TestnetOrder>` |
+| POST | `/testnet/orders` | V (own) | `{clientOrderId, symbol, side, type, quantity, limitPrice?}`: `201`; `200` for a retried `clientOrderId` (`409` if used for another order); `422 ORDER_REFUSED` with a `TestnetRefusalReason` |
+| GET | `/testnet/orders/{id}` | V (own) | `TestnetOrder` |
+| POST | `/testnet/orders/{id}/cancel` | V (own) | `200` once final, `202` with it as it is |
+| POST | `/testnet/orders/{id}/check` | V (own) | `200` with `check` (the comparison with the venue's own record), `202` while the venue has not answered |
+| GET | `/testnet/fills?cursor` | V (own) | `Page<TestnetFill>` |
+| GET, PUT | `/admin/settings/testnet` | A (`settings.manage`) | `{limits}`, audited as `settings.updated` |
+| GET, POST | `/admin/testnet/kill-switch` | A (`settings.manage`) | `{on}`, audited as `testnet.kill_switch` |
+
+- The `practice` channel also carries `testnet.order`, `testnet.fill`, `testnet.account` and `testnet.status` (the key, the connection, and a reset with the orders it lost).
+- Audit actions: `testnet_key.created`, `.api_key_entered` (fingerprint only), `.verified`, `.rejected`, `.deleted`; `testnet_order.requested`, `.refused`, `.sent` (the request without its signature), `.response`, `.event`, `.state`, `.filled`, `.cancel_requested`, `.cancel_pending`, `.cancel_sent`, `.check_requested`, `.checked`, `.reconciled`; `testnet.kill_switch`, `testnet.kill_switch_applied`, `testnet.reset_detected`.
+- Rate limit: 5 orders per second per user, as for practice orders.
+
 ### System and administration
 
 | Method | Path | Role | Returns |

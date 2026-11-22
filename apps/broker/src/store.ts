@@ -636,7 +636,8 @@ export class BrokerStore {
   }
 }
 
-async function fence(trx: Kysely<Database>, epoch: number): Promise<void> {
+/** Fails with LeaseLost when a newer broker holds the lease (every write checks it first). */
+export async function fence(trx: Kysely<Database>, epoch: number): Promise<void> {
   const row = await trx
     .selectFrom('trading.broker_state')
     .select('lease_epoch')

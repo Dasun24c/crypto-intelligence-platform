@@ -5,6 +5,7 @@ import { type JournalEntry, type JournalInput, replayJournal } from '@cip/paper-
 import { fillId, nameId } from './broker.js';
 import { loadBrokerConfig } from './config.js';
 import { BrokerStore } from './store.js';
+import { coinbaseSandboxCheck } from './testnet/coinbase.js';
 
 /**
  * `cip-broker replay [--since <journal seq>]`: replays the practice journal (criteria 14.3 and 16.6),
@@ -16,9 +17,22 @@ import { BrokerStore } from './store.js';
  * Runs journalled before the broker recorded its configuration replay with today's rules and fees,
  * and differ if those changed since.
  */
-const USAGE = 'usage: cip-broker replay [--since <journal seq>]';
+const USAGE = 'usage: cip-broker replay [--since <journal seq>] | cip-broker coinbase-sandbox';
+
+/**
+ * `cip-broker coinbase-sandbox`: the Coinbase format check (criterion 15.10). Sends the platform's
+ * Coinbase order requests to Coinbase's static Advanced Trade sandbox (no key; fixed answers) and
+ * prints every request and answer as JSON, to be recorded as the tests' fixtures. It never reaches a
+ * Coinbase matching engine.
+ */
+async function coinbaseSandbox(): Promise<number> {
+  const exchanges = await coinbaseSandboxCheck();
+  process.stdout.write(`${JSON.stringify({ recordedAt: new Date().toISOString(), exchanges }, null, 2)}\n`);
+  return exchanges.every((e) => e.status < 500) ? 0 : 2;
+}
 
 async function main(argv: string[]): Promise<number> {
+  if (argv[0] === 'coinbase-sandbox' && argv.length === 1) return coinbaseSandbox();
   const config = loadBrokerConfig();
   const log = createLogger({ service: 'broker', instance: INSTANCE_ID, level: config.LOG_LEVEL });
   const [command, flag, value] = argv;

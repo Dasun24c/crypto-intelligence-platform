@@ -31,6 +31,7 @@ import {
   type Trade,
 } from '@cip/paper-engine';
 import { MarketView } from './market.js';
+import type { TestnetDesk } from './testnet/desk.js';
 import { type AccountInfo, type AuditEntry, BrokerStore, type Cursors, LeaseLost } from './store.js';
 
 /** `practice:events` keeps about this many messages. */
@@ -73,6 +74,11 @@ export interface BrokerOptions {
   blockMs?: number;
   /** How often the instruments' rules and the practice settings are read again (ms; default 30 s). */
   refreshMs?: number;
+  /**
+   * Orders on Binance's Spot Test Network (Phase 15, ADR 027): runs while this broker holds the lease.
+   * Null when the test network is switched off.
+   */
+  testnet?: TestnetDesk | null;
 }
 
 /**
@@ -80,7 +86,9 @@ export interface BrokerOptions {
  * holds `lease:broker`; it reads `practice:commands`, the setups on `an:events` (automatic practice
  * trading, ADR 022) and the `md:trades:{id}` streams in order, feeds them to the paper engine and
  * the auto-trader, and stores each input's outcome in one fenced transaction before telling the
- * owner on `practice:events`. It has no venue client: nothing here reaches an exchange.
+ * owner on `practice:events`. Practice orders never reach an exchange; the test-network desk (ADR 027),
+ * which runs beside it under the same lease, is the only part that sends orders, and only to the test
+ * network.
  */
 export class Broker {
   readonly store: BrokerStore;
@@ -141,6 +149,7 @@ export class Broker {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     await this.loop;
+    await this.o.testnet?.deactivate();
     await this.flushCursors();
     await this.lease.release();
     this.engine = null;
@@ -151,7 +160,9 @@ export class Broker {
     if (this.lastError) return { status: 'degraded', detail: this.lastError };
     return {
       status: 'ok',
-      detail: this.active ? `active: ${this.tradeCursors.size} trade streams` : 'standby',
+      detail: this.active
+        ? `active: ${this.tradeCursors.size} trade streams${this.o.testnet ? `; ${this.o.testnet.describe()}` : ''}`
+        : 'standby',
     };
   }
 
@@ -196,6 +207,7 @@ export class Broker {
       'broker active',
     );
     this.loop = this.run(epoch);
+    void this.o.testnet?.activate(epoch);
   }
 
   /** A fresh engine and auto-trader from what is stored, journalled as a `load` entry. */
@@ -225,6 +237,7 @@ export class Broker {
     this.o.log.warn({ reason }, 'broker stands down');
     this.engine = null;
     this.trader = null;
+    void this.o.testnet?.deactivate();
   }
 
   private async streamEnd(stream: string): Promise<string> {

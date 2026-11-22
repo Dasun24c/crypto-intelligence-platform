@@ -83,7 +83,17 @@ const USER_CHANNELS = {
   practice: {
     stream: PRACTICE_EVENTS_STREAM,
     capability: 'practice.own',
-    types: ['practice.order', 'practice.fill', 'practice.account', 'practice.automatic'],
+    types: [
+      'practice.order',
+      'practice.fill',
+      'practice.account',
+      'practice.automatic',
+      // The test network (Phase 15, ADR 027): the user's orders, fills, balances and connection.
+      'testnet.order',
+      'testnet.fill',
+      'testnet.account',
+      'testnet.status',
+    ],
   },
 } as const satisfies Record<
   string,
@@ -731,7 +741,7 @@ export function toEnvelope(seq: string, fields: string[]): Envelope | null {
 /**
  * An entry of a per-user stream (`type`, `user`, `data`) as the envelope of its user's channel:
  * `alerts` (`alert.fired`, `notification.read`; ADR 020) or `practice` (`practice.order`,
- * `practice.fill`, `practice.account`; ADR 021; `practice.automatic`, ADR 022). Null for a type the
+ * `practice.fill`, `practice.account`; ADR 021; `practice.automatic`, ADR 022; `testnet.*`, ADR 027). Null for a type the
  * channel does not carry.
  */
 export function toUserEnvelope(

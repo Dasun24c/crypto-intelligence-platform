@@ -1,11 +1,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { expect, test } from '@playwright/test';
-import { submitSignIn } from '../support/session.ts';
+import { SECRET_FILE, submitSignIn } from '../support/session.ts';
 import { freshTotp } from '../support/totp.ts';
 import { ADMIN, DEV_PASSWORD } from '../support/users.ts';
 
-// The test admin's TOTP secret, kept between local runs (gitignored). A fresh stack enrols again.
-const SECRET_FILE = new URL('../.auth/e2e-admin-totp.txt', import.meta.url);
+// The test admin's TOTP secret: the same file as the shared sign-in helper's (E2E_ADMIN_TOTP_FILE names
+// another for a second stack on this computer), so a run on one stack never overwrites another's.
 
 test('an admin must use TOTP, then manages users and verifies the audit chain', async ({ page }) => {
   await page.goto('/');
@@ -20,7 +21,9 @@ test('an admin must use TOTP, then manages users and verifies the audit chain', 
   if (await setUp.isVisible()) {
     await setUp.click();
     secret = (await page.getByLabel('Setup key').innerText()).replace(/\s/g, '');
-    mkdirSync(new URL('.', SECRET_FILE), { recursive: true });
+    mkdirSync(typeof SECRET_FILE === 'string' ? dirname(SECRET_FILE) : new URL('.', SECRET_FILE), {
+      recursive: true,
+    });
     writeFileSync(SECRET_FILE, secret);
   } else {
     secret = readFileSync(SECRET_FILE, 'utf8').trim();

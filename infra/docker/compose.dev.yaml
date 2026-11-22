@@ -32,10 +32,11 @@ services:
       dockerfile: infra/docker/Dockerfile
       target: server
     user: root
-    command: ['node', 'infra/dev-secrets.mjs', '/secrets', '/secrets-jobs']
+    command: ['node', 'infra/dev-secrets.mjs', '/secrets', '/secrets-jobs', '/secrets-broker']
     volumes:
       - ../../.secrets:/secrets
       - ../../.secrets-jobs:/secrets-jobs
+      - ../../.secrets-broker:/secrets-broker
     restart: 'no'
 
   db:
@@ -116,6 +117,8 @@ services:
       DATABASE_URL_FILE: /secrets/db-url-svc_api
       AUTH_JWT_PRIVATE_KEY_FILE: /secrets/jwt-ed25519.pem
       MFA_ENCRYPTION_KEY_FILE: /secrets/mfa-key
+      # The public half of the broker's sealing key (Phase 15, ADR 027): the api seals test-network keys.
+      TESTNET_SEALING_PUBLIC_KEY_FILE: /secrets/testnet-sealing-public.pem
       CORS_ORIGINS: http://localhost:8080,http://localhost:5173,http://localhost:1420
     ports:
       - '127.0.0.1:${CIP_API_PORT:-3000}:3000'
@@ -177,13 +180,21 @@ services:
       retries: 24
 
   # Practice trading (Phase 14, ADR 021): fills simulated orders from the platform's own live data.
-  # It has no venue client and no exchange keys.
+  # Test-network orders (Phase 15, ADR 027): its test-network desk is the only part of the platform
+  # that sends orders, and only to Binance's Spot Test Network (test funds), once a user has entered a
+  # test-network key. TESTNET_ENABLED=false keeps it from connecting at all.
   broker:
     <<: *server
     command: ['node', 'apps/broker/dist/main.js']
     environment:
       <<: *service-env
       DATABASE_URL_FILE: /secrets/db-url-svc_broker
+      TESTNET_ENABLED: ${TESTNET_ENABLED:-true}
+      TESTNET_SEALING_KEY_FILE: /secrets-broker/testnet-sealing-key.pem
+    volumes:
+      - ../../.secrets:/secrets:ro
+      # Only this service mounts the folder with the test network's sealing key.
+      - ../../.secrets-broker:/secrets-broker:ro
     healthcheck:
       test: ['CMD', 'node', 'infra/healthcheck.mjs', 'http://127.0.0.1:9468/readyz']
       interval: 5s

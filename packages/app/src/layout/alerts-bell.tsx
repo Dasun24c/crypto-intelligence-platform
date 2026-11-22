@@ -30,7 +30,10 @@ export function AlertsBell() {
     };
   }, [open]);
 
-  const label = unread === 0 ? 'Alerts, none unread' : `Alerts, ${unread} unread`;
+  // The name carries the badge's own text: past 99 the badge says "99+", and so must the name (WCAG
+  // 2.5.3, axe's label-content-name-mismatch).
+  const shown = unread > 99 ? '99+' : String(unread);
+  const label = unread === 0 ? 'Alerts, none unread' : `Alerts, ${shown} unread`;
   return (
     <div ref={root} className="relative">
       <Button
@@ -45,7 +48,7 @@ export function AlertsBell() {
         <Bell className="size-4" aria-hidden />
         {unread > 0 ? (
           <span className="rounded-full bg-accent px-1.5 text-xs font-semibold text-accent-fg" aria-hidden>
-            {unread > 99 ? '99+' : unread}
+            {shown}
           </span>
         ) : null}
       </Button>

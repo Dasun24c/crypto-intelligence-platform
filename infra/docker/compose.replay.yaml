@@ -24,3 +24,32 @@ services:
       REPLAY_FILES: /replay/binance-demo.jsonl.gz,/replay/coinbase-demo.jsonl.gz
     volumes:
       - ./packages/exchange-adapters/fixtures/replay:/replay:ro
+  # The test network (Phase 15, ADR 027): a local stand-in of Binance's Spot Test Network
+  # (apps/broker/test/testnet/sim.ts), so nothing contacts the venue and the end-to-end tests can
+  # register keys, move its books, reset it and cut connections (control endpoints under /sim/).
+  testnet-sim:
+    image: cip-server:dev
+    pull_policy: never
+    command: ['node', 'apps/broker/test/testnet/sim.ts']
+    environment:
+      PORT: '8090'
+    ports:
+      - '127.0.0.1:${CIP_TESTNET_SIM_PORT:-18090}:8090'
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD', 'node', 'infra/healthcheck.mjs', 'http://127.0.0.1:8090/sim/health']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  broker:
+    environment:
+      TESTNET_ENABLED: 'true'
+      TESTNET_REST_URL: http://testnet-sim:8090
+      TESTNET_WS_API_URL: ws://testnet-sim:8090/ws-api/v3
+      TESTNET_STREAMS_URL: ws://testnet-sim:8090
+    depends_on:
+      testnet-sim:
+        condition: service_healthy

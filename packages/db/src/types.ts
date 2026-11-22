@@ -115,6 +115,11 @@ export interface Database {
   'trading.strategies': TradingStrategiesTable;
   'trading.auto_decisions': TradingAutoDecisionsTable;
   'trading.auto_days': TradingAutoDaysTable;
+  'trading.testnet_keys': TestnetKeysTable;
+  'trading.testnet_orders': TestnetOrdersTable;
+  'trading.testnet_fills': TestnetFillsTable;
+  'trading.testnet_accounts': TestnetAccountsTable;
+  'trading.testnet_controls': TestnetControlsTable;
   'ai.analyses': AiAnalysesTable;
   'ai.daily_usage': AiDailyUsageView;
   'onchain.labels': OnchainLabelsTable;
@@ -647,12 +652,110 @@ export interface TradingBrokerStateTable {
   commands_cursor: Generated<string>;
   /** Its position in an:events (migration 0013). */
   setups_cursor: Generated<string>;
+  /** The test-network desk's position in testnet:commands (migration 0017). */
+  testnet_cursor: Generated<string>;
   trade_cursors: ColumnType<
     Record<string, string>,
     Record<string, string> | undefined,
     Record<string, string>
   >;
   updated_at: Generated<Date>;
+}
+
+// ---------------------------------------------------------------- the test network (data model §11, Phase 15)
+// Orders on Binance's Spot Test Network (ADR 027): test funds only.
+
+export type TestnetKeyStatusValue = 'created' | 'registered' | 'verified' | 'rejected';
+
+export interface TestnetKeysTable {
+  user_id: string;
+  key_id: string;
+  public_key: string;
+  /** Sealed to the broker's key; the api's role cannot read these two columns. */
+  private_key_sealed: Buffer;
+  api_key_sealed: Buffer | null;
+  api_key_fingerprint: string | null;
+  status: TestnetKeyStatusValue;
+  status_reason: string | null;
+  can_trade: boolean | null;
+  verified_at: Date | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export type TestnetOrderStatusValue =
+  | 'new'
+  | 'sending'
+  | 'unknown'
+  | 'open'
+  | 'partially_filled'
+  | 'filled'
+  | 'cancelled'
+  | 'expired'
+  | 'rejected'
+  | 'refused'
+  | 'not_placed'
+  | 'reset';
+
+export interface TestnetOrdersTable {
+  id: string;
+  user_id: string;
+  key_id: string;
+  client_order_id: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  type: 'market' | 'limit';
+  quantity: string;
+  limit_price: string | null;
+  value_estimate: string | null;
+  status: TestnetOrderStatusValue;
+  refusal_reason: string | null;
+  venue_error: string | null;
+  venue_order_id: string | null;
+  venue_status: string | null;
+  executed_quantity: ColumnType<string, string | undefined, string>;
+  cumulative_quote: ColumnType<string, string | undefined, string>;
+  cancel_requested_at: Date | null;
+  sent_at: Date | null;
+  venue_updated_at: Date | null;
+  check_result: unknown;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export interface TestnetFillsTable {
+  order_id: string;
+  /** bigint: node-postgres returns it as a string. */
+  trade_id: ColumnType<string, string | number, never>;
+  user_id: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  price: string;
+  quantity: string;
+  quote_quantity: string;
+  commission: string;
+  commission_asset: string;
+  maker: boolean;
+  traded_at: Date;
+  source: 'response' | 'stream' | 'reconcile';
+  created_at: Generated<Date>;
+}
+
+export interface TestnetAccountsTable {
+  user_id: string;
+  balances: ColumnType<{ asset: string; free: string; locked: string }[], string | undefined, string>;
+  can_trade: boolean | null;
+  commission: ColumnType<{ maker: string; taker: string } | null, string | null, string | null>;
+  venue_updated_at: Date | null;
+  reset_detected_at: Date | null;
+  updated_at: Generated<Date>;
+}
+
+export interface TestnetControlsTable {
+  id: number;
+  kill_switch: Generated<boolean>;
+  changed_by: string | null;
+  changed_at: Date | null;
 }
 
 // ---------------------------------------------------------------- analysis (data model §5)
@@ -958,6 +1061,11 @@ export type TradingStrategyRow = Selectable<TradingStrategiesTable>;
 export type TradingAutoDecisionRow = Selectable<TradingAutoDecisionsTable>;
 export type NewTradingAutoDecision = Insertable<TradingAutoDecisionsTable>;
 export type TradingAutoDayRow = Selectable<TradingAutoDaysTable>;
+export type TestnetKeyRow = Selectable<TestnetKeysTable>;
+export type TestnetOrderRow = Selectable<TestnetOrdersTable>;
+export type NewTestnetOrder = Insertable<TestnetOrdersTable>;
+export type TestnetFillRow = Selectable<TestnetFillsTable>;
+export type TestnetAccountRow = Selectable<TestnetAccountsTable>;
 export type AiAnalysisRow = Selectable<AiAnalysesTable>;
 export type NewAiAnalysis = Insertable<AiAnalysesTable>;
 export type OnchainLabelRow = Selectable<OnchainLabelsTable>;

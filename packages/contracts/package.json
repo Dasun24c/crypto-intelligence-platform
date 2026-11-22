@@ -12,6 +12,10 @@
     "./practice-commands": {
       "@cip/source": "./src/practice-commands.ts",
       "default": "./dist/practice-commands.js"
+    },
+    "./testnet-commands": {
+      "@cip/source": "./src/testnet-commands.ts",
+      "default": "./dist/testnet-commands.js"
     }
   },
   "scripts": {

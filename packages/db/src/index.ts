@@ -9,5 +9,6 @@ export * from './profiles.js';
 export * from './calendar.js';
 export * from './alerts.js';
 export * from './trading.js';
+export * from './testnet.js';
 export * from './ai.js';
 export * from './onchain.js';

@@ -73,6 +73,14 @@ function api(inbox: Notification[] = [], extra: Record<string, unknown> = {}) {
 const bell = () => screen.getByRole('button', { name: /^Alerts, / });
 
 describe('alerts in the app (Phase 8)', () => {
+  it('names the bell with its badge’s own text, past 99 unread too (WCAG 2.5.3)', async () => {
+    api(Array.from({ length: 122 }, (_, i) => notification(i + 1)));
+    const { session, user } = await signedIn('viewer');
+    renderApp('/', session, user);
+    await waitFor(() => expect(bell().getAttribute('aria-label')).toBe('Alerts, 99+ unread'));
+    expect(bell().textContent).toBe('99+');
+  });
+
   it('shows a live alert as a native notification when its rule asks for this app, never when quiet', async () => {
     api();
     const notify = vi.fn(() => Promise.resolve());

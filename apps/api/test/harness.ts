@@ -35,7 +35,9 @@ export const fakeVenues: VenueDirectory = {
         },
 };
 
-export async function startApi(opts: { venues?: VenueDirectory } = {}): Promise<Harness> {
+export async function startApi(
+  opts: { venues?: VenueDirectory; env?: Record<string, string> } = {},
+): Promise<Harness> {
   const { privateKey } = generateKeyPairSync('ed25519');
   const config = ApiEnvSchema.parse({
     NODE_ENV: 'test',
@@ -47,6 +49,7 @@ export async function startApi(opts: { venues?: VenueDirectory } = {}): Promise<
     CORS_ORIGINS: WEB_ORIGIN,
     TRUST_PROXY: 'loopback',
     COOKIE_SECURE: 'false',
+    ...opts.env,
   });
   const clock = {
     now: Date.now(),

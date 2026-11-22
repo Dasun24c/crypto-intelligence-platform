@@ -28,6 +28,13 @@ import {
 } from './practice/practice.controller.js';
 import { PracticeRepository } from './practice/practice.repository.js';
 import { PracticeService } from './practice/practice.service.js';
+import {
+  AdminTestnetKillSwitchController,
+  AdminTestnetSettingsController,
+  TestnetController,
+} from './testnet/testnet.controller.js';
+import { TestnetRepository } from './testnet/testnet.repository.js';
+import { TestnetService } from './testnet/testnet.service.js';
 import { AlertsRepository } from './alerts/alerts.repository.js';
 import { CalendarController, CalendarSyncQueue } from './calendar/calendar.controller.js';
 import { CalendarRepository } from './calendar/calendar.repository.js';
@@ -108,6 +115,9 @@ export class AppModule {
         PracticeController,
         PracticeAutomaticController,
         AdminPracticeSettingsController,
+        TestnetController,
+        AdminTestnetSettingsController,
+        AdminTestnetKillSwitchController,
         AiController,
         AdminAiSettingsController,
         WhalesController,
@@ -161,6 +171,8 @@ export class AppModule {
         PracticeRepository,
         PracticeService,
         AutomaticService,
+        TestnetRepository,
+        TestnetService,
         AiRepository,
         AiService,
         WhalesRepository,

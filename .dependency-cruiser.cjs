@@ -73,9 +73,39 @@ module.exports = {
       to: { path: '^packages/contracts/src/practice-commands[.]ts$' },
     },
     {
+      name: 'only-the-api-and-broker-handle-test-network-orders',
+      severity: 'error',
+      comment:
+        "TRD-12: only a person's request through the api's test-network module places, cancels or checks a test-network order; setups, alerts, the AI and jobs cannot (ADR 027).",
+      from: {
+        pathNot: ['^apps/api/src/testnet/', '^apps/broker/', '^packages/contracts/', '[.]test[.]ts$'],
+      },
+      to: { path: '^packages/contracts/src/testnet-commands[.]ts$' },
+    },
+    {
+      name: 'only-the-broker-starts-the-test-network-adapter',
+      severity: 'error',
+      comment:
+        'TRD-14, criterion 15.4: the test-network adapter, the only code that talks to a venue about orders, is started by the broker alone; the practice engine and the rest of the broker never import it (ADR 027).',
+      from: {
+        path: '^apps/broker/src/',
+        pathNot: ['^apps/broker/src/testnet/', '^apps/broker/src/(main|broker|cli)[.]ts$'],
+      },
+      to: { path: '^apps/broker/src/testnet/' },
+    },
+    {
+      name: 'only-the-test-network-adapter-opens-sockets-in-the-broker',
+      severity: 'error',
+      comment:
+        'TRD-14: in the broker, only the test-network adapter (and its local stand-in) opens WebSockets (ADR 027).',
+      from: { path: '^apps/broker/', pathNot: ['^apps/broker/src/testnet/', '^apps/broker/test/testnet/'] },
+      to: { path: 'node_modules/ws/' },
+    },
+    {
       name: 'broker-has-no-venue-client',
       severity: 'error',
-      comment: 'The broker never reaches an exchange (ADR 021, criterion 14.10).',
+      comment:
+        'The broker never uses the market-data venue clients (ADR 021, criterion 14.10); its test-network adapter is its own (ADR 027).',
       from: { path: '^apps/broker/' },
       to: { path: '^packages/exchange-adapters/' },
     },

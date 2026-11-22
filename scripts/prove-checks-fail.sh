@@ -6,7 +6,10 @@
 set -u
 cd "$(dirname "$0")/.."
 
-cleanup() { rm -f packages/contracts/src/zz-*.ts e2e/tests/zz-fail.spec.ts; rm -rf "${NEG_DIR:-}"; }
+cleanup() {
+  rm -f packages/contracts/src/zz-*.ts apps/broker/src/zz-*.ts apps/broker/src/testnet/zz-*.ts e2e/tests/zz-fail.spec.ts
+  rm -rf "${NEG_DIR:-}"
+}
 trap cleanup EXIT
 
 echo "| Check | Planted violation | Command | Exit code | Caught |"
@@ -32,6 +35,16 @@ prove "Unit tests" packages/contracts/src/zz-fail.test.ts \
 prove "Build" packages/contracts/src/zz-build.ts "export const = ;" "pnpm --filter @cip/contracts build"
 prove "No-trading check" packages/contracts/src/zz-trade.ts \
   "export const url = 'https://api.binance.com/api/v3/order';" "pnpm check:no-trading"
+# Phase 15 (criterion 15.4): order endpoints only in the broker's test-network adapter, production
+# order endpoints nowhere (the adapter included), and the test hosts only in the adapter.
+prove "No-trading check: order endpoint outside the test-network adapter" apps/broker/src/zz-trade.ts \
+  "export const path = '/api/v3/order';" "pnpm check:no-trading"
+prove "No-trading check: production order endpoint in the adapter" apps/broker/src/testnet/zz-trade.ts \
+  "export const url = 'https://api.binance.com/api/v3/order';" "pnpm check:no-trading"
+prove "No-trading check: production address in the adapter" apps/broker/src/testnet/zz-host.ts \
+  "export const base = 'https://api.binance.com';" "pnpm check:no-trading"
+prove "No-trading check: test-network host outside the adapter" packages/contracts/src/zz-host.ts \
+  "export const base = 'https://testnet.binance.vision';" "pnpm check:no-trading"
 prove "Playwright smoke" e2e/tests/zz-fail.spec.ts \
   "import { expect, test } from '@playwright/test'; test('fails on purpose', async ({ page }) => { await page.goto('/'); await expect(page.getByRole('heading', { name: 'Not on this page' })).toBeVisible({ timeout: 2000 }); });" \
   "pnpm e2e --grep 'fails on purpose'"

@@ -33,6 +33,9 @@
   /* Practice trading (Phase 14): every practice screen carries this colour, so simulated orders are
      never mistaken for anything real. Violet: distinct from bullish, bearish and the status tones. */
   --color-practice: #c39bf2;
+  /* The test network (Phase 15): real orders on Binance's test exchange with test funds. Teal, unlike
+     the practice violet, so a test-network screen is never mistaken for a simulated one, or for real. */
+  --color-testnet: #2dd4bf;
 
   --radius-sm: 4px;
   --radius-md: 6px;

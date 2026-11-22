@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-// Criterion 9.5: the Grok key lives only in the jobs service. Two checks:
+// Criterion 9.5: the Grok key lives only in the jobs service. Criterion 15.3: the test network's
+// sealing key lives only in the broker, and no image holds a test-network key. Two checks:
 //   node scripts/scan-images.mjs <image>...   every file of every layer of each image (via `docker save`)
-//                                             holds no xAI key, and not the key in .secrets-jobs/grok-api-key
+//                                             holds no xAI key, not the key in .secrets-jobs/grok-api-key,
+//                                             not the broker's sealing key (.secrets-broker) and not the
+//                                             test analyst's test-network API key (e2e/.auth)
 //   node scripts/scan-images.mjs --containers [project]
 //                                             of the compose project's containers (default `cip`), only jobs
-//                                             mounts .secrets-jobs or is told where the key is
-// The key itself is never printed: a finding names the file and the rule, not the value.
+//                                             mounts .secrets-jobs or is told where the key is, and only the
+//                                             broker mounts .secrets-broker or is told where its key is
+// A key itself is never printed: a finding names the file and the rule, not the value.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -23,6 +27,21 @@ if (args[0] === '--containers') {
 
 const KEY_FILE = new URL('../.secrets-jobs/grok-api-key', import.meta.url);
 const key = existsSync(KEY_FILE) ? readFileSync(KEY_FILE, 'utf8').trim() : '';
+/** Secrets of Phase 15 to look for by value: the broker's sealing key (a line of its PEM body) and the test analyst's API key. */
+const read = (path) => {
+  const url = new URL(path, import.meta.url);
+  return existsSync(url) ? readFileSync(url, 'utf8') : '';
+};
+const sealingLine = read('../.secrets-broker/testnet-sealing-key.pem')
+  .split('\n')
+  .find((l) => /^[A-Za-z0-9+/]{60,}$/.test(l.trim()))
+  ?.trim();
+const testnetKey = read('../e2e/.auth/testnet-api-key.txt').trim();
+const VALUES = [
+  ...(key ? [{ label: 'the configured Grok key', value: key }] : []),
+  ...(sealingLine ? [{ label: "the broker's test-network sealing key", value: sealingLine }] : []),
+  ...(testnetKey ? [{ label: "the test analyst's test-network API key", value: testnetKey }] : []),
+];
 const RULES = [{ label: 'xAI API key', pattern: /\bxai-[A-Za-z0-9]{20,}/ }];
 const findings = [];
 const totals = [];
@@ -42,7 +61,7 @@ if (findings.length > 0) {
   process.exit(1);
 }
 console.log(
-  `Image scan passed (${key ? 'the configured key and ' : ''}the xAI key pattern): ${totals.join('; ')}.`,
+  `Image scan passed (the xAI key pattern${VALUES.map((v) => `, ${v.label}`).join('')}): ${totals.join('; ')}.`,
 );
 
 /** `docker save` of one image, as one buffer. */
@@ -108,7 +127,7 @@ function scanTar(buf, where, seen, depth) {
     seen.bytes += body.length;
     const text = body.toString('latin1');
     for (const rule of RULES) if (rule.pattern.test(text)) findings.push(`${where}:${name}: ${rule.label}`);
-    if (key && body.indexOf(key) !== -1) findings.push(`${where}:${name}: the configured Grok key`);
+    for (const v of VALUES) if (body.indexOf(v.value) !== -1) findings.push(`${where}:${name}: ${v.label}`);
   }
 }
 
@@ -135,6 +154,14 @@ function checkContainers(project) {
   for (const c of rows) {
     const service = c.Config.Labels['com.docker.compose.service'];
     const mounts = (c.Mounts ?? []).filter((m) => /[\\/]\.secrets-jobs$/.test(m.Source ?? ''));
+    const brokerMounts = (c.Mounts ?? []).filter((m) => /[\\/]\.secrets-broker$/.test(m.Source ?? ''));
+    const brokerEnv = (c.Config.Env ?? []).filter((e) => /^TESTNET_SEALING_KEY(_FILE)?=/.test(e));
+    const brokerAllowed = service === 'broker' || (service === 'secrets' && brokerEnv.length === 0);
+    if ((brokerMounts.length || brokerEnv.length) && !brokerAllowed)
+      problems.push(`${service} can reach the test network's sealing key`);
+    if (service === 'broker' && brokerMounts.some((m) => m.RW))
+      problems.push('broker mounts its key folder writable');
+    if (brokerMounts.length) report.push(`${service}: sees the sealing-key folder`);
     const env = (c.Config.Env ?? []).filter((e) => /^(GROK_API_KEY|XAI_API_KEY)(_FILE)?=/.test(e));
     // The one-off `secrets` service creates the empty key file and exits; it never reads it.
     const allowed = service === 'jobs' || (service === 'secrets' && env.length === 0);

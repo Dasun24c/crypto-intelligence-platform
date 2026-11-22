@@ -24,6 +24,13 @@ export const REDACT_PATHS = [
   'res.headers["set-cookie"]',
   'headers.authorization',
   'headers.cookie',
+  // Test-network keys and signed requests (Phase 15, ADR 027): never logged, wherever they appear.
+  'apiKey',
+  'privateKey',
+  'signature',
+  '*.apiKey',
+  '*.privateKey',
+  '*.signature',
 ];
 
 export interface CreateLoggerOptions {

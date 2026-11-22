@@ -23,6 +23,7 @@
     "ioredis": "catalog:",
     "kysely": "catalog:",
     "pg": "catalog:",
+    "ws": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -33,8 +34,10 @@
     "@testcontainers/postgresql": "catalog:",
     "@types/node": "catalog:",
     "@types/pg": "catalog:",
+    "@types/ws": "catalog:",
     "@typescript/native": "catalog:",
     "@vitest/coverage-v8": "catalog:",
+    "fast-check": "catalog:",
     "testcontainers": "catalog:",
     "typescript": "catalog:",
     "uuid": "catalog:",

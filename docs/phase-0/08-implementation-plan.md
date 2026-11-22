@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: Phase 14 added, and Phase 15 drafted for a later decision ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-15: Phase 16 added ([proposal 002](../proposals/002-automatic-practice-trading.md)). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: Phase 14 added, and Phase 15 drafted for a later decision ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-15: Phase 16 added ([proposal 002](../proposals/002-automatic-practice-trading.md)). Amended 2026-11-22: Phase 15 approved, with its requirements (TRD-12–TRD-20) and final criteria. |
 | Date | 2026-11-09 |
 | Rule | One phase at a time. A phase starts only after the previous phase's acceptance report is approved. |
 
@@ -38,7 +38,7 @@ Requirement IDs (MD-, GLD-, TA-, SMC-, AI-, VIZ-, UI-, WH-, AL-, WD-, SEC-, ENG-
 | 10 | 3D visualization | M | Brain driven by real system activity |
 | 11 | Whale Tracker | M | Exchange-flow view and on-chain monitoring |
 | 12 | Historical analytics and replay UI | M | Outcome statistics, replay comparison, exports |
-| 15 | Exchange test networks (if approved) | L | The same orders sent to Binance's Spot Test Network, with test funds. Decided after Phase 14 is accepted. |
+| 15 | Exchange test networks | L | Orders on Binance's Spot Test Network, with test funds, from the Practice Trading page; keys made and kept on the server; Coinbase format checks. Approved 2026-11-22. |
 | 13 | Hardening and release | L | Security review, load and soak tests, signed desktop builds, operations docs |
 
 Sizes are relative (M ≈ 1×, L ≈ 1.5–2×, XL ≈ 2.5–3×). Calendar estimates come with the Phase 1 plan, once team size is known.
@@ -311,34 +311,39 @@ Built after Phase 14 is accepted and before Phase 9 ([proposal 002](../proposals
 | 12.2 | Labels say "historical observations" and never imply expected performance | SMC-08 |
 | 12.3 | A replay started from the UI matches the live digest for overlapping periods. When parameters differ, the differences are listed. | SMC-08, NFR-14 |
 
-## Phase 15 — Exchange test networks (if approved)
+## Phase 15 — Exchange test networks
 
-**Draft.** Built only if you approve it after Phase 14 is accepted (decision T5 in [proposal 001](../proposals/001-trading.md)). Its requirements (TRD-12 onwards, since TRD-09 to TRD-11 went to Phase 16) and final criteria are written then.
+**Approved 2026-11-22** (decision T5 in [proposal 001](../proposals/001-trading.md)), with these choices: Binance's Spot Test Network, and Coinbase format checks only; one key pair per user, made by the server; limits of 100 USDT per order, 5 open orders and 200 USDT of losses a day. Requirements TRD-12 to TRD-20 (REQUIREMENTS revision 7).
 
 **Scope**
 
-- Orders from the same screens sent to Binance's Spot Test Network, which uses test funds. Coinbase is checked against its static sandbox for request and response formats only.
-- Keys created and kept on the server: an Ed25519 key pair per user, stored encrypted, the private key never leaving the server.
+- A "Binance test network" account on the Practice Trading page: market and limit orders, to buy or sell, and cancelling, on the monitored Binance pairs the test network lists, sent to Binance's Spot Test Network and matched there with test funds.
+- Keys made and kept on the server: an Ed25519 key pair per user, only the public half shown; the private key and the API key stored sealed to the broker, whose key no other service holds.
 - A fixed list of test hosts; the no-trading check narrowed to the broker's test-network adapter, with production order endpoints still forbidden everywhere.
-- An order state machine, idempotent client order ids, the venue's user-data stream, and reconciliation after any disconnect.
-- Server-side limits (order value, open orders, daily loss) and an admin kill switch.
-- A "Test network: test funds" banner, and handling of the test network's monthly resets.
+- An order state machine, idempotent client order ids, the venue's user-data stream, and reconciliation after any disconnect or restart; requests within the venue's rate limits.
+- Server-side limits (order value, open orders, the day's loss) and an admin kill switch.
+- A "Test network: test funds" banner, the test network's own prices on the ticket, and handling of the test network's resets.
+- Coinbase Advanced Trade order formats checked against its sandbox. A local stand-in of the test network for integration tests and CI.
+- Not in Phase 15: a stop and target on test-network buys, automatic trading on the test network, and "Practise this setup" there.
 
-| # | Criterion |
-|---|---|
-| 15.1 | An order goes through its whole life on Binance's Spot Test Network (placed, partly filled, filled, cancelled), and the platform's state equals the venue's after each step |
-| 15.2 | A retried submission never creates a second order. After a network cut in the middle of an order, state is reconciled within 10 s of reconnecting, with no duplicate or lost order (chaos test). |
-| 15.3 | Scans find no key in logs, bundles or images; no endpoint returns one; keys are stored encrypted; the private key never leaves the server |
-| 15.4 | The broker refuses production hosts (startup and runtime tests). The CI check fails on a production order endpoint anywhere, and on any order endpoint outside the broker's test-network adapter. |
-| 15.5 | An order over a limit is refused before it leaves. The kill switch cancels every open test order and blocks new ones within 5 s. |
-| 15.6 | A burst of orders stays within the venue's rate limits |
-| 15.7 | Every order request, venue response and state change is audited |
+| # | Criterion | Covers |
+|---|---|---|
+| 15.1 | An order goes through its whole life on Binance's Spot Test Network (placed, partly filled, filled, cancelled), and the platform's state equals the venue's after each step. Shown end to end on the live stack with a test account's key, and on a local stand-in of the test network in CI | TRD-12, TRD-15 |
+| 15.2 | A retried submission never creates a second order. After a network cut in the middle of an order (the request lost, the answer lost, the user-data stream cut) and after a broker restart, state is reconciled within 10 s of reconnecting, with no duplicate or lost order | TRD-15 |
+| 15.3 | Scans find no key in logs, bundles or images; no endpoint returns one; keys are stored encrypted; the private key never leaves the server | TRD-13 |
+| 15.4 | The broker refuses production hosts (startup and runtime tests). The CI check fails on a production order endpoint anywhere, and on any order endpoint outside the broker's test-network adapter | TRD-14 |
+| 15.5 | An order over a limit is refused before it leaves. The kill switch cancels every open test order and blocks new ones within 5 s | TRD-16 |
+| 15.6 | A burst of orders stays within the venue's rate limits | TRD-15 |
+| 15.7 | Every order request, venue response and state change is audited, and the hash chain verifies | TRD-19 |
+| 15.8 | The banner is on every test-network screen; the ticket shows the test network's price and the confirmation; axe finds no serious violations and it works from the keyboard | TRD-17, NFR-10 |
+| 15.9 | A venue reset (simulated on the stand-in) marks the lost open orders "reset by the venue" and tells the user | TRD-18 |
+| 15.10 | The Coinbase order requests and the sandbox's responses match the formats the adapter reads and writes (recorded once from the sandbox, then checked in unit tests) | TRD-20 |
 
 ## Phase 13 — Hardening and release
 
 **Scope**
 
-- Security review against ASVS Level 2, dependency and image audits. It covers the trading path (Phase 14, and Phase 15 if built).
+- Security review against ASVS Level 2, dependency and image audits. It covers the trading path (Phases 14, 15 and 16), the test-network keys and the broker's test-network adapter included.
 - Load test, 72 h soak test, backup and restore drill.
 - Signed and notarized desktop builds with auto-update.
 - Deployment guide, runbooks, and final acceptance against the requirements.
@@ -368,6 +373,7 @@ Built after Phase 14 is accepted and before Phase 9 ([proposal 002](../proposals
 | Configurable alerts | 8.1–8.6 |
 | Practice buying and selling with simulated orders, labelled, without any exchange connection | 14.1–14.7, 14.10 |
 | Automatic practice trading under a user's own rules and limits, logged, labelled and audited | 16.1–16.7 |
+| Orders on Binance's Spot Test Network with test funds, keys kept on the server, limits and a kill switch, no production exchange reachable | 15.1–15.10 |
 | Web and desktop | 1.3, 1.8, 8.2, 13.5 |
 | Recovery from network interruptions | 2.4, 2.6, 8.4 |
 | Automated tests and deployment documentation | 1.2, 13.6 |

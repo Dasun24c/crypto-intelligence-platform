@@ -1,5 +1,7 @@
 # Project: AI-Powered Cryptocurrency Intelligence & Monitoring Platform
 
+> Revision 7 (2026-11-22) — adds orders on Binance's Spot Test Network, paid for with test funds that are worth nothing (section 11, "Test-network orders"), plus changes to the main objective, sections 3.1 and 10, the data model and the final acceptance criteria. Keys are made and kept on the server, limits and a kill switch are checked before an order leaves, and no order can reach a production exchange. Real money stays out of the initial release. See [proposal 001](docs/proposals/001-trading.md) (decision T5) and [ADR 027](docs/adr/027-exchange-test-networks.md).
+>
 > Revision 6 (2026-11-16) — automatic practice buys spend a fixed amount by default (10 USDT, or 10 USD on Coinbase); sizing by the position-size calculator at the user's risk per trade stays as a choice (section 11). Switching automatic trading on offers notifications of each automatic trade (alert rules of the user's own). Practice balances only, as before. See [ADR 022](docs/adr/022-automatic-practice-trading.md#changed-2026-11-16-a-fixed-amount-per-buy) and [its notifications](docs/adr/022-automatic-practice-trading.md#changed-2026-11-16-notifications-of-each-automatic-trade).
 >
 > Revision 5 (2026-11-15) — adds automatic practice trading: rules a user sets may place practice orders on their own practice account, switched on by them, within their limits (section 11), plus changes to section 3.1, the data model and the final acceptance criteria. Real-money trading stays out of the initial release, and the AI never decides an order. See [proposal 002](docs/proposals/002-automatic-practice-trading.md).
@@ -27,6 +29,7 @@ Develop a real-time cryptocurrency monitoring system with:
 - Interactive 3D neural network visualization
 - Notifications and historical analytics
 - **Practice trading: buying and selling with simulated orders and no real money (see 11)**
+- **Orders on Binance's test exchange (its Spot Test Network), paid for with test funds and no real money (see 11)**
 
 This must be a real working system, not a static dashboard or simulated demonstration.
 
@@ -118,7 +121,7 @@ Validate all calculations against reference datasets.
 - **Closed candles only** for structure decisions (BOS, MSS/CHOCH, sweep confirmation). Intra-candle events may raise provisional alerts but must not change the confirmed state.
 - **Multi-timeframe model:** H4 and H1 provide context (trend, POIs, liquidity pools). M15 and M5 provide confirmation (sweep, MSS, entry zone). Which timeframes play each role must be configurable per instrument.
 - **Instrument profiles:** SMC and indicator parameters belong to an instrument profile. Ship at least two default profiles, **crypto majors** (BTC, ETH, SOL) and **gold** (PAXG). Calibrate each one against its own labelled data rather than copying values from the other.
-- The output is **analysis and education, not trading signals.** No order reaches an exchange. Users can place practice orders, which are simulated inside the platform (see 11). A person places each manual order; automatic practice orders are placed only for a user who has switched automatic trading on, only on their own practice account, under the rules and limits they set (see 11). Entry, stop-loss and take-profit levels are hypothetical reference levels used to evaluate setups.
+- The output is **analysis and education, not trading signals.** No order reaches a production exchange. Users can place practice orders, which are simulated inside the platform, and orders on Binance's Spot Test Network, which use test funds (see 11). A person places each manual order; automatic practice orders are placed only for a user who has switched automatic trading on, only on their own practice account, under the rules and limits they set (see 11). Entry, stop-loss and take-profit levels are hypothetical reference levels used to evaluate setups.
 
 #### 3.2 Market structure
 
@@ -322,6 +325,7 @@ Alerts must be de-duplicated, rate-limited and delivered through in-app, web and
 - Implement authentication, authorization and audit logging.
 - Validate all AI outputs.
 - Do not implement real-money trading in the initial release. SMC setups, hypothetical levels and the position-size calculator must not connect to any exchange's order-placement API. They may fill in a practice order ticket, which a person submits.
+- Exchange test-network keys are created and stored on the server only, encrypted, and never returned to a client (revision 7).
 
 ### 11. Practice trading (new)
 
@@ -369,10 +373,22 @@ Let users practise buying and selling without real money. Practice orders are si
 - State the simulation's limits: a practice order neither moves the market nor waits in a queue, and fills on thin books are less certain and flagged "thin book".
 - Audit every order placed, cancelled, refused or filled, and every reset.
 
+**Test-network orders (revision 7)**
+
+- Each user may connect their own account on Binance's Spot Test Network and send spot market and limit orders, to buy or sell, on the monitored Binance pairs the test network lists, and cancel them, from the Practice Trading page. The test network's own engine matches them, and they are paid for with test funds that are worth nothing. Each user reaches only their own test-network orders and balances.
+- Keys are made and kept on the server: the server creates an Ed25519 key pair for each user and shows only its public half; the user registers it on the test network and enters the API key it returns. The private key and the API key are stored encrypted, with the decryption key held outside the database and readable only by the broker. No endpoint returns them, and they are never logged.
+- The broker sends requests only to a fixed list of test-network hosts, and refuses to start or to send a request otherwise. Order and account endpoints may appear only in its test-network adapter; production order endpoints stay forbidden everywhere.
+- Orders follow a state machine. A retried submission never makes a second order, and a request with no answer is never sent twice. Fills and changes come from the venue's user-data stream, and the platform reconciles with the venue after any disconnect or restart. Requests stay within the venue's rate limits.
+- Limits are checked on the server before an order leaves: an order's value (100 USDT by default), the open orders (5) and the day's loss (200 USDT). Admins can change them, and an admin kill switch cancels every open test order and blocks new ones until it is switched off.
+- Every test-network screen and result says "Test network: test funds", in a banner unlike the practice banner. The ticket shows the test network's own prices, never the live exchange's, and confirms the venue, side, quantity, price, estimated cost and fees before sending.
+- When the test network is reset (about monthly, without notice), the platform marks the open orders it lost "reset by the venue" and tells the user.
+- Every order request, venue response and order state change, every key and limit change, and every use of the kill switch is audited.
+- Coinbase: the requests and responses of Coinbase Advanced Trade orders are checked against Coinbase's sandbox. No Coinbase order is sent to any matching engine.
+- Not in revision 7: a stop and target attached to a test-network buy, automatic trading on the test network (it stays on practice balances), and "Practise this setup" there (setups come from live prices, which the test network does not follow).
+
 **Out of scope**
 
-- No order reaches an exchange, and no money moves: no deposits, withdrawals or transfers.
-- Orders on exchange test networks, which use test funds, may follow in a later phase after a separate decision.
+- No order reaches a production exchange, and no money moves: no deposits, withdrawals or transfers.
 - Real-money trading stays out of the initial release (see 10), automatic or not.
 
 ## Engineering requirements
@@ -414,6 +430,10 @@ Implement:
 - `practice_ledger` (account, asset, amount, reason, reference)
 - `practice_strategies` (user, account, switched on, rules, limits, version)
 - `practice_auto_decisions` (strategy, setup, placed or skipped, reason, rules version, order)
+- `testnet_keys` (user, key pair id, public key, sealed private key, sealed API key, status)
+- `testnet_orders` (user, pair, side, type, quantity, limit price, status, client order id, venue order id, executed quantity and value)
+- `testnet_fills` (order, venue trade id, price, quantity, commission, maker or taker)
+- `testnet_accounts` (user, the venue's balances, a reset noticed)
 
 Time-series tables use TimescaleDB hypertables where appropriate.
 
@@ -463,6 +483,7 @@ The finished application must:
 - Generate configurable alerts.
 - **Let users practise buying and selling with simulated orders filled from live market data, clearly labelled as simulated, without any exchange connection.**
 - **Let users switch on automatic practice trading under their own rules and limits, on practice balances only, with every decision logged and every automatic order labelled and audited.**
+- **Let users send orders to Binance's Spot Test Network with test funds: keys made and kept on the server, limits and a kill switch checked before an order leaves, the platform's records equal to the venue's, and no way for an order to reach a production exchange.**
 - Work as both a web and desktop application.
 - Recover correctly from network interruptions.
 - Have automated tests and deployment documentation.

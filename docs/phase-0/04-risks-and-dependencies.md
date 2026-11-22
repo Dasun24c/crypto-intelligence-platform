@@ -104,7 +104,7 @@ Likelihood (L) and impact (I) are rated High, Medium or Low.
 | GitHub (Actions, Container Registry) | CI/CD and images | Organisation account | Depends on plan | GitHub terms | Runner minutes | GitLab CI | Assumed (D7) |
 | Hosting provider | Production and staging VMs | Account | Quote needed | — | Must be a Binance-accessible region | Another provider | Pending (D2) |
 | Let's Encrypt (through Caddy) | TLS certificates | Automatic | Free | — | Issuance rate limits | Commercial certificate | Standard |
-| Binance Spot Test Network | Test-network orders (Phase 15, if approved) | API key created on the test network | Free | Test-network terms (to be read before Phase 15) | Reset about monthly, without notice; prices independent of the live exchange | Binance Demo Mode (needs a real Binance account) | Verified 2026-11-13: BTCUSDT, ETHUSDT, SOLUSDT and PAXGUSDT listed as trading |
+| Binance Spot Test Network | Test-network orders (Phase 15, approved 2026-11-22) | An Ed25519 key per user, made by the platform and registered by the user on the test network (GitHub sign-in); trading must be allowed for the key | Free | Test-network terms (to be read before Phase 15) | Reset about monthly, without notice; prices independent of the live exchange | Binance Demo Mode (needs a real Binance account) | Verified 2026-11-13: BTCUSDT, ETHUSDT, SOLUSDT and PAXGUSDT listed as trading |
 | Coinbase Advanced Trade sandbox | Request and response format checks (Phase 15, if approved) | Public, no key | Free | Coinbase terms | Static, pre-defined responses; no matching engine | — | Verified 2026-11-13 (documentation) |
 
 ## 3. Watch list
@@ -115,4 +115,4 @@ Likelihood (L) and impact (I) are rated High, Medium or Low.
 - Tauri 2.x releases (stay off the v3 alpha until it's stable).
 - TimescaleDB release notes: API renames.
 - BullMQ release notes: Valkey support.
-- Binance Spot Test Network changelog: resets and changes (Phase 15, if approved).
+- Binance Spot Test Network changelog: resets and changes (Phase 15). The listen-key user-data stream was removed from the test network on 2026-02-04; the platform uses the WebSocket API's `userDataStream.subscribe`.

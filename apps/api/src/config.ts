@@ -46,6 +46,12 @@ export const ApiEnvSchema = z.object({
   /** Secure flag on the refresh cookie. Only ever false for plain-HTTP local testing. */
   COOKIE_SECURE: z.stringbool().default(true),
   OTEL_EXPORTER_OTLP_ENDPOINT: z.url().optional(),
+  /**
+   * The public half of the broker's sealing key (RSA, PEM; Phase 15, ADR 027): the api seals each
+   * user's test-network private key and API key with it, and cannot open them. Absent: the test
+   * network cannot be set up on this server.
+   */
+  TESTNET_SEALING_PUBLIC_KEY: z.string().includes('PUBLIC KEY').optional(),
 });
 
 export type ApiConfig = z.infer<typeof ApiEnvSchema>;

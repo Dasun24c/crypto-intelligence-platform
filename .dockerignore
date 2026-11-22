@@ -5,6 +5,7 @@
 .git
 .secrets
 .secrets-jobs
+.secrets-broker
 .env
 .env.*
 apps/desktop/src-tauri/target

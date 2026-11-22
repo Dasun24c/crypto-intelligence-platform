@@ -156,6 +156,13 @@ const routeTree = rootRoute.addChildren([
     validateSearch: readPracticeSearch,
     component: lazyRouteComponent(() => import('./pages/practice-trading.js'), 'PracticeTradingPage'),
   }),
+  // Phase 15: the user's own account on Binance's Spot Test Network (every role).
+  createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/practice/test-network',
+    beforeLoad: requireCapability('practice.own'),
+    component: lazyRouteComponent(() => import('./pages/practice-testnet.js'), 'TestNetworkPage'),
+  }),
   createRoute({ getParentRoute: () => rootRoute, path: '/system', component: SystemHealthPage }),
   createRoute({ getParentRoute: () => rootRoute, path: '/profile', component: ProfilePage }),
   createRoute({

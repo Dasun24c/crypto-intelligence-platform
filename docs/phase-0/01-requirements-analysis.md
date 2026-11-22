@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13 for revision 4 (practice trading), and 2026-11-15 for revision 5 (automatic practice trading). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13 for revision 4 (practice trading), 2026-11-15 for revision 5 (automatic practice trading), and 2026-11-22 for revision 7 (exchange test networks). |
 | Phase | 0 — Analysis and design |
 | Date | 2026-11-09 |
-| Source | [REQUIREMENTS.md](../../REQUIREMENTS.md), revision 3; revision 4 (practice trading, [proposal 001](../proposals/001-trading.md)) approved 2026-11-13; revision 5 (automatic practice trading, [proposal 002](../proposals/002-automatic-practice-trading.md)) approved 2026-11-15 |
+| Source | [REQUIREMENTS.md](../../REQUIREMENTS.md), revision 3; revision 4 (practice trading, [proposal 001](../proposals/001-trading.md)) approved 2026-11-13; revision 5 (automatic practice trading, [proposal 002](../proposals/002-automatic-practice-trading.md)) approved 2026-11-15; revision 7 (exchange test networks, decision T5 of [proposal 001](../proposals/001-trading.md)) approved 2026-11-22 |
 
 ## 1. What we are building
 
@@ -19,7 +19,7 @@ These assumptions shape the design. Each one lists what changes if it turns out 
 |---|---|---|
 | A1 | One organisation self-hosts the platform for a small number of named users (up to about 50). It is not a public SaaS product. | A public service would need multi-tenancy, a market-data redistribution licence review, stronger abuse controls and a larger scaling plan. |
 | A2 | Three roles: **admin**, **analyst**, **viewer**. | The RBAC matrix in the architecture needs changing. |
-| A3 | Only public market data is used. The initial release stores **no exchange API keys**, so no exchange secret can leak to a client. | If an exchange channel needs authentication (see feasibility), a read-only key is stored on the server only. |
+| A3 | Only public market data is used, and the initial release stores **no production exchange keys**. From revision 7, each user's key for Binance's Spot Test Network (test funds only) is made and kept on the server, encrypted, and never returned to a client (TRD-13). | If an exchange channel needs authentication (see feasibility), a read-only key is stored on the server only. |
 | A4 | The backend runs in a hosting region where Binance's public API is reachable. | Binance blocks some locations. The wrong region means no Binance data at all. |
 | A5 | 9 instrument–venue pairs at launch: 8 monitored pairs plus Coinbase USDT-USD as a reference for currency conversion. The design ceiling is 50 pairs. | More pairs need more analyzer instances (horizontal scaling is designed in). |
 | A6 | The desktop app is a client of the same backend. It runs no backend services and no analysis locally. | An offline-capable desktop app would need a local database and engine: a much larger project. |
@@ -95,7 +95,7 @@ Each requirement gets a stable ID. Tests and acceptance reports reference these 
 | SEC-01 | Credentials protected; the AI key stays on the backend; no exchange secrets in clients | §10 | 1 onward |
 | SEC-02 | Authentication, RBAC authorization, audit logging | §10 | 1 |
 | SEC-03 | AI output validation | §10 | 9 |
-| SEC-04 | No real-money trading; no order reaches an exchange; no deposits, withdrawals or transfers. Simulated practice orders are allowed from revision 4 (TRD-01–08), and automatic ones under a user's own rules from revision 5 (TRD-09–11). | §3.1, §10 | All |
+| SEC-04 | No real-money trading; no order reaches a production exchange; no deposits, withdrawals or transfers. Simulated practice orders are allowed from revision 4 (TRD-01–08), automatic ones under a user's own rules from revision 5 (TRD-09–11), and orders on Binance's Spot Test Network, with test funds, from revision 7 (TRD-12–20). | §3.1, §10 | All |
 | ENG-01 | Monorepo, clean architecture, typed contracts, migrations, environment configuration, structured logging, automated tests, Docker, CI/CD, documentation including the SMC rulebook | Engineering | 1 onward |
 
 ### Practice trading (revision 4)
@@ -113,6 +113,20 @@ Each requirement gets a stable ID. Tests and acceptance reports reference these 
 | TRD-09 | Automatic practice trading: per-user rules (account, pairs, patterns, minimum checklist score, minimum reward for the risk, risk per trade) and limits (open trades, one per pair, orders per day, daily loss); off by default; a stop that switches it off and cancels its orders. It acts on confirmed bullish setups only; never on the AI's output | §11 (revision 5) | 16 |
 | TRD-10 | Every automatic decision is logged with its reason; every automatic order is labelled "Automatic", audited with its setup and rules version, and alerted; rule changes are audited | §11 (revision 5) | 16 |
 | TRD-11 | Automatic decisions are deterministic: the same setups, market data and rules give the same decisions and fills on replay | §11 (revision 5) | 16 |
+
+### Exchange test networks (revision 7)
+
+| ID | Requirement | Spec | Phase |
+|---|---|---|---|
+| TRD-12 | Test-network orders: every user may connect their own Binance Spot Test Network account and send spot market and limit orders, to buy or sell, on the monitored Binance pairs the test network lists, and cancel them, from the Practice Trading page. Test funds only; each user reaches only their own test-network orders and balances | §11 (revision 7) | 15 |
+| TRD-13 | Keys made and kept on the server: an Ed25519 key pair per user, only its public half shown; the user registers it and enters the API key the venue returns. The private key and the API key are stored encrypted, the decryption key held outside the database and readable only by the broker; no endpoint returns them; never logged | §10, §11 (revision 7) | 15 |
+| TRD-14 | Test hosts only: the broker sends requests only to a fixed list of test-network hosts and refuses to start or to send otherwise. Order and account endpoints appear only in its test-network adapter; production order endpoints stay forbidden everywhere (the CI check) | §11 (revision 7) | 15 |
+| TRD-15 | Order handling: a state machine; idempotent client order ids (a retried submission never makes a second order, and a request with no answer is never sent twice); fills and changes from the user-data stream; reconciliation after any disconnect or restart; requests within the venue's rate limits | §11 (revision 7) | 15 |
+| TRD-16 | Limits checked on the server before an order leaves: an order's value (default 100 USDT), open orders (5) and the day's loss (200 USDT), changeable by admins; an admin kill switch that cancels every open test order and blocks new ones | §11 (revision 7) | 15 |
+| TRD-17 | Every test-network screen and result labelled "Test network: test funds", in a banner unlike the practice banner; the ticket shows the test network's own prices and confirms the venue, side, quantity, price, estimated cost and fees before sending | §11 (revision 7) | 15 |
+| TRD-18 | Venue resets: the platform notices a reset of the test network, marks the open orders it lost "reset by the venue", and tells the user | §11 (revision 7) | 15 |
+| TRD-19 | Every order request, venue response and order state change, every key and limit change, and every use of the kill switch is audited in the hash-chained log | §10, §11 (revision 7) | 15 |
+| TRD-20 | Coinbase formats: requests and responses of Coinbase Advanced Trade orders checked against Coinbase's sandbox; no Coinbase order sent to any matching engine | §11 (revision 7) | 15 |
 
 ## 4. Non-functional requirements (proposed targets)
 
@@ -142,7 +156,7 @@ The spec asks for "maintainable, secure, scalable and reliable" without numbers.
 
 ## 5. Out of scope for the initial release
 
-- Real-money orders, exchange accounts, or anything that moves money, automatic or not. Simulated practice trading is in scope from revision 4 (§11, TRD-01–08), and automatic practice trading from revision 5 (TRD-09–11); orders on exchange test networks wait for a separate decision.
+- Real-money orders, exchange accounts, or anything that moves money, automatic or not. Simulated practice trading is in scope from revision 4 (§11, TRD-01–08), automatic practice trading from revision 5 (TRD-09–11), and orders on Binance's Spot Test Network, with test funds, from revision 7 (TRD-12–20). Production exchanges stay out.
 - Strategy backtesting with profit and loss, fees or slippage. Setup outcomes are tracked in R multiples only, and practice trading only moves forward in time.
 - Mobile apps.
 - A public, multi-tenant service.
@@ -156,7 +170,7 @@ The spec asks for "maintainable, secure, scalable and reliable" without numbers.
 | # | Finding | Proposed resolution |
 |---|---|---|
 | C1 | §1 says to recompute SMC state after a gap is backfilled. §3.1 says detections must never repaint. | Analysis for an instrument **pauses at a data gap** and resumes once the gap is repaired, so nothing published ever has to be recomputed. If a gap can't be repaired, the engine processes a gap marker and flags affected setups `data_gap` (rulebook §9). |
-| C2 | "Never expose exchange secrets" assumes there are secrets. | None are needed for public data (A3). The rule still applies to the Grok key and any future provider keys. |
+| C2 | "Never expose exchange secrets" assumes there are secrets. | None are needed for public data (A3). The rule applies to the Grok key, any future provider keys, and from revision 7 to the users' test-network keys (TRD-13). |
 | C3 | "Market trend detection" (§2) and SMC trend (§3.2) are different signals. | Keep both, clearly labelled: the indicator trend (EMA alignment and slope) and the structure trend (swing-based). |
 | C4 | The Pattern 4 summary card shows a continuation ("sweep, fill, then expand"). The detailed card shows a reversal toward an internal FVG. | Implement the detailed card's reversal definition first. The continuation variant is a separate judgement call (rulebook J7). |
 | C5 | Checklist item 1 asks for higher-timeframe trend alignment, but patterns 1, 2 and 4 are usually reversals. | Full credit when aligned. Half credit when the higher timeframe is ranging and the sweep happened in its premium zone (bearish) or discount zone (bullish). Otherwise no credit (rulebook §7). |

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import {
   type APIRequestContext,
   type APIResponse,
@@ -70,7 +71,10 @@ export async function signIn(page: Page, email: string): Promise<void> {
 }
 
 // The test admin's TOTP secret, kept between local runs (gitignored); a fresh stack enrols again.
-const SECRET_FILE = new URL('../.auth/e2e-admin-totp.txt', import.meta.url);
+// E2E_ADMIN_TOTP_FILE names another file for a second stack on the same computer (its own database,
+// so its own enrolment), such as a local run of the replay stack beside the live one.
+export const SECRET_FILE: string | URL =
+  process.env.E2E_ADMIN_TOTP_FILE ?? new URL('../.auth/e2e-admin-totp.txt', import.meta.url);
 
 /**
  * Signs the seeded admin in with TOTP, enrolling on a fresh stack. A code is refused if the same
@@ -88,7 +92,9 @@ export async function signInAdmin(page: Page): Promise<void> {
   if (await setUp.isVisible()) {
     await setUp.click();
     secret = (await page.getByLabel('Setup key').innerText()).replace(/\s/g, '');
-    mkdirSync(new URL('.', SECRET_FILE), { recursive: true });
+    mkdirSync(typeof SECRET_FILE === 'string' ? dirname(SECRET_FILE) : new URL('.', SECRET_FILE), {
+      recursive: true,
+    });
     writeFileSync(SECRET_FILE, secret);
   } else {
     secret = readFileSync(SECRET_FILE, 'utf8').trim();
