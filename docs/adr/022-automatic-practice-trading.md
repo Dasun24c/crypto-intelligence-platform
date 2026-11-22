@@ -129,3 +129,6 @@ Refinements made while building it, within the decision above:
 - **Alerts.** A decision on the `practice` channel carries the buy's size and prices, which the `practice_auto_order` alert reads; a pause carries when it happened.
 - **Recovery.** An input whose write fails is applied again after a reload from the stored state, so its decision is made once (an integration test blocks the write, then lets it through).
 
+## Changed 2026-11-22: its buys may also go to the test network (approved, not built)
+
+[proposal 004](../proposals/004-automatic-test-network-trading.md), approved on 2026-11-22, lets a user whose automatic practice trading is on, on the Binance account, also switch it on for their test-network account (REQUIREMENTS revision 8, TRD-21–TRD-23). Each buy this trader places is then also placed there, as the same limit buy, and the test exchange holds its exit. Nothing here changes: the decider, its rules, limits, journal and replays stay as they are, and the test network decides nothing of its own. Phase 17 builds it, with ADR 028 for the test-network part.

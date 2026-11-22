@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (§21). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (§21). Amended 2026-11-22: exchange test networks (§22) and automatic trading on the test network (§23). |
 | Date | 2026-11-09 |
 | Related | [Requirements analysis](01-requirements-analysis.md) · [Data model](05-data-model.md) · [API contracts](06-api-contracts.md) · [SMC rulebook](07-smc-rulebook.md) · [Feasibility](02-feasibility.md) (verified versions and vendor facts) |
 
@@ -564,3 +564,15 @@ Approved 2026-11-22 (decision T5 of [proposal 001](../proposals/001-trading.md),
 - **Orders.** `new` (api), then `sending` (stored before the request), then the venue's states. An order with no answer becomes `unknown`: it is never sent again, only asked about by its id (the order's id is the venue's client order id), and becomes `not_placed` if the venue confirms it never got it. Fills come from the answer, the user-data stream (WebSocket API `session.logon` and `userDataStream.subscribe`) and reconciliation, and are stored once per trade. A pure state machine applies only newer reports.
 - **Limits and rates.** The api and the desk both check the venue's rules and the limits (an order's value, open orders, the day's loss, the kill switch). A rate budget keeps within 80 % of the venue's windows and stops for any `Retry-After`.
 - **Tests.** A local stand-in of the test network (`apps/broker/test/testnet/sim.ts`) runs in the broker's integration tests and, as the `testnet-sim` service, in the replay stack that CI's end-to-end tests use.
+
+## 23. Automatic trading on the test network (Phase 17)
+
+Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trading.md), REQUIREMENTS revision 8). Planned; the details go in ADR 028 at the start of Phase 17.
+
+- **What it is.** For each user who switches it on, every automatic practice buy (§21, Phase 16) is also placed on Binance's Spot Test Network (§22), and the test exchange holds its exit. The practice trader's rules decide; nothing new decides.
+- **Where it runs.** In the broker, which already has both parts under one lease: the auto-trader hands each automatic buy it places to the test-network desk. The auto-trader's decisions stay pure and replayable; the desk's part goes through the same state machine, journal and reconciliation as a manual test-network order.
+- **Checks before the buy.** The user's switch and verified key, the pair listed on the test network, the gap between the test network's price and the live market's (at most 1 %), the test network's limits, the kill switch and the balance. A buy that fails one is not sent, and the decision log says why.
+- **Orders.** The entry is a limit buy at the setup's entry, cancelled when the setup ends before it fills. Once it fills, in whole or in part, the exit is an order list on the venue: a stop that sells at market at the invalidation, and a limit sell (maker only) at target 1, one cancelling the other, for the quantity bought less the fee. If the venue refuses it because a level has passed, the desk sells at market.
+- **Limits.** The test network's limits apply to buys only; an exit counts as one open order, and no limit refuses one. The stop control and the kill switch cancel exits, and sell nothing.
+- **Cuts and restarts.** Order lists join the reconciliation. The exit's client id is derived from its entry's, so after any reconnect or restart a filled automatic buy without a live exit gets exactly one.
+- **Hosts and checks.** Unchanged: only the fixed test hosts. The no-trading check allows the order-list endpoint only in the test-network adapter, as it does the other order endpoints; the stand-in gains order lists for the tests.

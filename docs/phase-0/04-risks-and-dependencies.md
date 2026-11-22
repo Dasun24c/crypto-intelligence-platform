@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: trading risks R31–R37 and the test-network dependencies ([proposal 001](../proposals/001-trading.md)). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: trading risks R31–R37 and the test-network dependencies ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-22: risks R43–R46 of automatic trading on the test network ([proposal 004](../proposals/004-automatic-test-network-trading.md)). |
 | Date | 2026-11-09 |
 | Review | At the end of every phase, as part of its acceptance report |
 
@@ -81,6 +81,10 @@ Likelihood (L) and impact (I) are rated High, Medium or Low.
 | R40 | Pressure to point the automatic trader at real money | M | H | Real money stays out; it would need its own proposal and proposal 001's stage C conditions | 16 onward |
 | R41 | A decision bug: the wrong pair, size or level | L | M | A pure, deterministic decider; property tests; replays; the decision log and audit | 16 |
 | R42 | A new analysis ruleset changes which setups qualify | M | L | The ruleset and rules versions recorded with every decision | 16 |
+| R43 | The test network's prices drift from the live market's, so its automatic trades fill and exit unlike the setups | M | L | The 1 % gap check before a buy; the gap recorded with every automatic buy; results labelled test funds, never presented as performance | 17 |
+| R44 | A filled automatic buy is left without its exit: the exit refused, lost in a cut, or cancelled by the stop or the kill switch | M | L | The exit held by the venue; a missing exit placed again after any reconnect or restart (TRD-23); "No exit" on the page; an alert | 17 |
+| R45 | Automatic test-network trading is taken as a step toward automatic real money | M | H | Real money stays out; it would need proposal 001's stage C conditions and a proposal of its own | 17 onward |
+| R46 | A test-network reset wipes automatic orders and balances mid-trade | H | L | Phase 15's reset handling; such trades marked "reset by the venue"; nothing sent again by itself | 17 |
 
 ## 2. Third-party dependency register
 
@@ -104,7 +108,7 @@ Likelihood (L) and impact (I) are rated High, Medium or Low.
 | GitHub (Actions, Container Registry) | CI/CD and images | Organisation account | Depends on plan | GitHub terms | Runner minutes | GitLab CI | Assumed (D7) |
 | Hosting provider | Production and staging VMs | Account | Quote needed | — | Must be a Binance-accessible region | Another provider | Pending (D2) |
 | Let's Encrypt (through Caddy) | TLS certificates | Automatic | Free | — | Issuance rate limits | Commercial certificate | Standard |
-| Binance Spot Test Network | Test-network orders (Phase 15, approved 2026-11-22) | An Ed25519 key per user, made by the platform and registered by the user on the test network (GitHub sign-in); trading must be allowed for the key | Free | Test-network terms (to be read before Phase 15) | Reset about monthly, without notice; prices independent of the live exchange | Binance Demo Mode (needs a real Binance account) | Verified 2026-11-13: BTCUSDT, ETHUSDT, SOLUSDT and PAXGUSDT listed as trading |
+| Binance Spot Test Network | Test-network orders (Phase 15, approved 2026-11-22) and automatic ones with their exits (Phase 17, approved 2026-11-22) | An Ed25519 key per user, made by the platform and registered by the user on the test network (GitHub sign-in); trading must be allowed for the key | Free | Test-network terms (to be read before Phase 15) | Reset about monthly, without notice; prices independent of the live exchange | Binance Demo Mode (needs a real Binance account) | Verified 2026-11-13: BTCUSDT, ETHUSDT, SOLUSDT and PAXGUSDT listed as trading |
 | Coinbase Advanced Trade sandbox | Request and response format checks (Phase 15, if approved) | Public, no key | Free | Coinbase terms | Static, pre-defined responses; no matching engine | — | Verified 2026-11-13 (documentation) |
 
 ## 3. Watch list

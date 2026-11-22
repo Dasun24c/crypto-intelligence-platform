@@ -1,5 +1,7 @@
 # Project: AI-Powered Cryptocurrency Intelligence & Monitoring Platform
 
+> Revision 8 (2026-11-22) — adds automatic trading on Binance's Spot Test Network: a user whose automatic practice trading is on may also switch it on for their test-network account, which then gets the same limit buys, with each exit held by the test exchange (section 11, "Automatic trading on the test network"), plus changes to sections 3.1 and 11's orders, the data model and the final acceptance criteria. Test funds only; real money stays out of the initial release. See [proposal 004](docs/proposals/004-automatic-test-network-trading.md).
+>
 > Revision 7 (2026-11-22) — adds orders on Binance's Spot Test Network, paid for with test funds that are worth nothing (section 11, "Test-network orders"), plus changes to the main objective, sections 3.1 and 10, the data model and the final acceptance criteria. Keys are made and kept on the server, limits and a kill switch are checked before an order leaves, and no order can reach a production exchange. Real money stays out of the initial release. See [proposal 001](docs/proposals/001-trading.md) (decision T5) and [ADR 027](docs/adr/027-exchange-test-networks.md).
 >
 > Revision 6 (2026-11-16) — automatic practice buys spend a fixed amount by default (10 USDT, or 10 USD on Coinbase); sizing by the position-size calculator at the user's risk per trade stays as a choice (section 11). Switching automatic trading on offers notifications of each automatic trade (alert rules of the user's own). Practice balances only, as before. See [ADR 022](docs/adr/022-automatic-practice-trading.md#changed-2026-11-16-a-fixed-amount-per-buy) and [its notifications](docs/adr/022-automatic-practice-trading.md#changed-2026-11-16-notifications-of-each-automatic-trade).
@@ -121,7 +123,7 @@ Validate all calculations against reference datasets.
 - **Closed candles only** for structure decisions (BOS, MSS/CHOCH, sweep confirmation). Intra-candle events may raise provisional alerts but must not change the confirmed state.
 - **Multi-timeframe model:** H4 and H1 provide context (trend, POIs, liquidity pools). M15 and M5 provide confirmation (sweep, MSS, entry zone). Which timeframes play each role must be configurable per instrument.
 - **Instrument profiles:** SMC and indicator parameters belong to an instrument profile. Ship at least two default profiles, **crypto majors** (BTC, ETH, SOL) and **gold** (PAXG). Calibrate each one against its own labelled data rather than copying values from the other.
-- The output is **analysis and education, not trading signals.** No order reaches a production exchange. Users can place practice orders, which are simulated inside the platform, and orders on Binance's Spot Test Network, which use test funds (see 11). A person places each manual order; automatic practice orders are placed only for a user who has switched automatic trading on, only on their own practice account, under the rules and limits they set (see 11). Entry, stop-loss and take-profit levels are hypothetical reference levels used to evaluate setups.
+- The output is **analysis and education, not trading signals.** No order reaches a production exchange. Users can place practice orders, which are simulated inside the platform, and orders on Binance's Spot Test Network, which use test funds (see 11). A person places each manual order. Automatic practice orders are placed only for a user who has switched automatic trading on, only on their own practice account, under the rules and limits they set. If that user also switches it on for the test network, the same orders are placed on their own test-network account (see 11). Entry, stop-loss and take-profit levels are hypothetical reference levels used to evaluate setups.
 
 #### 3.2 Market structure
 
@@ -344,7 +346,7 @@ Let users practise buying and selling without real money. Practice orders are si
 - Market and limit orders, to buy or sell, and cancelling an open order.
 - An optional protective stop and target attached to a buy. When one fills, the other is cancelled.
 - A person places every manual order, after a confirmation step. Setups and the position-size calculator may fill in the order ticket ("Practise this setup"); the user reviews and submits it.
-- Apart from a user's own automatic practice trading (below), setups, alerts, the AI and scheduled jobs never place, change or cancel an order. The order ticket never opens from AI output, and the AI never sees users' orders or balances.
+- Apart from a user's own automatic practice trading and, if they switch it on, its copy on their test-network account (below), setups, alerts, the AI and scheduled jobs never place, change or cancel an order. The order ticket never opens from AI output, and the AI never sees users' orders or balances.
 
 **Automatic practice trading**
 
@@ -384,7 +386,16 @@ Let users practise buying and selling without real money. Practice orders are si
 - When the test network is reset (about monthly, without notice), the platform marks the open orders it lost "reset by the venue" and tells the user.
 - Every order request, venue response and order state change, every key and limit change, and every use of the kill switch is audited.
 - Coinbase: the requests and responses of Coinbase Advanced Trade orders are checked against Coinbase's sandbox. No Coinbase order is sent to any matching engine.
-- Not in revision 7: a stop and target attached to a test-network buy, automatic trading on the test network (it stays on practice balances), and "Practise this setup" there (setups come from live prices, which the test network does not follow).
+
+**Automatic trading on the test network (revision 8)**
+
+- A user whose automatic practice trading is on, on the Binance practice account, may also switch it on for their test-network account, once their key is verified. It is off by default, and nobody, admins included, can switch it on for someone else.
+- It decides nothing of its own: each automatic practice buy is also placed on the test network, as the same limit buy at the setup's entry, for the amount the user's rules give (a fixed amount, or the position-size calculator's size capped by the order value limit). It is not sent, and the decision says why, when the test network's price is more than 1 % from the live market's, the test network doesn't list the pair, a test-network limit refuses it, the kill switch is on, or the test balance is too low.
+- It cancels the buy if the setup expires or is invalidated before the buy fills. Once the buy fills, in whole or in part, the test exchange holds the exit: a stop that sells at market at the setup's invalidation and a limit sell at target 1, one cancelling the other, for the quantity bought less the fee. If the exchange refuses the exit because its price has already passed one of them, the platform sells at market and records why.
+- The test network's limits apply to automatic buys; no limit refuses an exit. The stop control switches both off and cancels their automatic orders, exits included, within 5 seconds, and the kill switch cancels every test-network order, exits included. Neither sells what was bought, and such a trade is shown as having no exit.
+- A cut or a restart never makes a second automatic buy or a second exit, and never loses an exit: after any reconnect or restart the platform reconciles order lists too, and places an exit that is missing for a filled automatic buy. A venue reset marks automatic trades "reset by the venue".
+- Every automatic test-network order is labelled "Automatic", linked to its setup and practice decision, audited with the rules version and the gap between the two prices, and alerted. Each practice decision records whether it went to the test network, or why not.
+- Not in revision 8: a stop and target attached to a manual test-network buy, and "Practise this setup" on the test network.
 
 **Out of scope**
 
@@ -428,10 +439,10 @@ Implement:
 - `practice_orders` (account, instrument, side, type, quantity, limit and stop prices, status, idempotency key, source: manual, setup or automatic)
 - `practice_fills` (order, price, quantity, fee, maker or taker, the market data the fill was based on)
 - `practice_ledger` (account, asset, amount, reason, reference)
-- `practice_strategies` (user, account, switched on, rules, limits, version)
-- `practice_auto_decisions` (strategy, setup, placed or skipped, reason, rules version, order)
+- `practice_strategies` (user, account, switched on, also on the test network, rules, limits, version)
+- `practice_auto_decisions` (strategy, setup, placed or skipped, reason, rules version, order, sent to the test network or why not, the gap between the two prices)
 - `testnet_keys` (user, key pair id, public key, sealed private key, sealed API key, status)
-- `testnet_orders` (user, pair, side, type, quantity, limit price, status, client order id, venue order id, executed quantity and value)
+- `testnet_orders` (user, pair, side, type, quantity, limit and stop prices, status, client order id, venue order id, executed quantity and value, source: manual or automatic, and for an automatic order its setup, decision and order list)
 - `testnet_fills` (order, venue trade id, price, quantity, commission, maker or taker)
 - `testnet_accounts` (user, the venue's balances, a reset noticed)
 
@@ -484,6 +495,7 @@ The finished application must:
 - **Let users practise buying and selling with simulated orders filled from live market data, clearly labelled as simulated, without any exchange connection.**
 - **Let users switch on automatic practice trading under their own rules and limits, on practice balances only, with every decision logged and every automatic order labelled and audited.**
 - **Let users send orders to Binance's Spot Test Network with test funds: keys made and kept on the server, limits and a kill switch checked before an order leaves, the platform's records equal to the venue's, and no way for an order to reach a production exchange.**
+- **Let users also switch on their automatic trading for their test-network account, with each trade's exit held by the test exchange, and every automatic test-network order labelled and audited.**
 - Work as both a web and desktop application.
 - Recover correctly from network interruptions.
 - Have automated tests and deployment documentation.

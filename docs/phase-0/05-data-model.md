@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: the `trading` schema (§10, practice trading). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: the `trading` schema (§10, practice trading). Amended 2026-11-22: the test network (§11) and its automatic trading (§12). |
 | Date | 2026-11-09 |
 | Database | PostgreSQL 18 + TimescaleDB 2.31 ([feasibility §7](02-feasibility.md#7-stack-versions-and-licences)) |
 
@@ -866,3 +866,13 @@ Migration 0017 ([ADR 027](../adr/027-exchange-test-networks.md)).
 - `trading.testnet_controls`: the kill switch (one row). `trading.broker_state.testnet_cursor`: the desk's position in `testnet:commands`.
 - **Grants and policies**: `svc_api` inserts keys and orders (row-level security: orders only as `new` or `refused`, with nothing executed and no venue state), reads every column of the keys except the two sealed ones, and switches the kill switch. `svc_broker` reads everything and writes the orders' venue state, fills, accounts and the keys' verdict. The analyzer and jobs services have no access.
 - The limits are `app.settings` key `testnet` (`{ limits }`; defaults 100 USDT, 5 orders, 200 USDT).
+
+## 12. `trading`: automatic trading on the test network (Phase 17)
+
+Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trading.md)). Planned; the final names come with the migration and ADR 028.
+
+- `trading.strategies` gains `testnet_enabled` (off by default); switching it on or off raises `version` and is audited, like the other rules.
+- `trading.auto_decisions` gains the test network's part of each placed decision: `testnet_outcome` (`sent` or `not_sent`), `testnet_reason`, `testnet_order_id` and `price_gap_pct` (the gap between the test network's price and the live market's when it was checked).
+- `trading.testnet_orders` gains `source` (`manual` or `auto`), and for an automatic order its `setup_id`, `decision_id`, `role` (`entry`, `exit`, or `exit_market` when a refused exit was sold at market), `stop_price` and `order_list_id`.
+- A new `trading.testnet_order_lists`: each automatic exit: its client id (derived from the entry's), the venue's order list id, `entry_order_id`, `quantity`, `stop_price`, `target_price`, `status` and its times. Its two orders are rows of `testnet_orders`.
+- **Grants and policies**: `svc_api` updates `testnet_enabled` and still inserts only manual orders. `svc_broker` inserts automatic test-network orders and order lists, only for users whose switch is on (a row-level policy), and writes the decisions' test-network columns.

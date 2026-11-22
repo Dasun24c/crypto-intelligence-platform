@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (Phase 14). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (Phase 14). Amended 2026-11-22: automatic trading on the test network (Phase 17, planned). |
 | Date | 2026-11-09 |
 | Source of truth | zod schemas in `packages/contracts`. OpenAPI 3.1 is generated from them. |
 
@@ -277,6 +277,14 @@ All need `practice.own` (every role) and reach only the caller's own key, orders
 - The `practice` channel also carries `testnet.order`, `testnet.fill`, `testnet.account` and `testnet.status` (the key, the connection, and a reset with the orders it lost).
 - Audit actions: `testnet_key.created`, `.api_key_entered` (fingerprint only), `.verified`, `.rejected`, `.deleted`; `testnet_order.requested`, `.refused`, `.sent` (the request without its signature), `.response`, `.event`, `.state`, `.filled`, `.cancel_requested`, `.cancel_pending`, `.cancel_sent`, `.check_requested`, `.checked`, `.reconciled`; `testnet.kill_switch`, `testnet.kill_switch_applied`, `testnet.reset_detected`.
 - Rate limit: 5 orders per second per user, as for practice orders.
+
+> **Planned for Phase 17**, automatic trading on the test network ([proposal 004](../proposals/004-automatic-test-network-trading.md)); the final shapes come with ADR 028. All need `practice.own` and reach only the caller's own rules and orders:
+>
+> - `POST /practice/automatic/testnet/on` (`{ version }`) → `200`; `409` when the rules changed; `422` when automatic practice trading is off or not on the Binance account, or the test-network key is not verified. `POST /practice/automatic/testnet/off` → `200`. Audited as `practice_auto.testnet_on` and `.testnet_off`.
+> - `GET /practice/automatic` gains `testnet` (`enabled`, and why it is unavailable when it is). `AutoDecision` gains `testnet` (`outcome`: `sent` or `not_sent`, `reason`, `orderId`, `priceGapPct`).
+> - `TestnetOrder` gains `source` (`manual` or `auto`), and for an automatic buy its `setupId`, `decisionId` and `exit` (its stop and target, status, and "no exit" when there is none). `POST /testnet/orders` still takes only manual orders.
+> - `POST /practice/automatic/stop` also cancels the automatic test-network orders, exits included.
+> - A new alert kind, `testnet_auto_order`: a buy placed, filled or not sent, and an exit filled. "Notify me of automatic trades" also makes its rule.
 
 ### System and administration
 

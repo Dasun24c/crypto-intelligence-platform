@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: Phase 14 added, and Phase 15 drafted for a later decision ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-15: Phase 16 added ([proposal 002](../proposals/002-automatic-practice-trading.md)). Amended 2026-11-22: Phase 15 approved, with its requirements (TRD-12–TRD-20) and final criteria. |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: Phase 14 added, and Phase 15 drafted for a later decision ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-15: Phase 16 added ([proposal 002](../proposals/002-automatic-practice-trading.md)). Amended 2026-11-22: Phase 15 approved, with its requirements (TRD-12–TRD-20) and final criteria. Amended 2026-11-22: Phase 17 added ([proposal 004](../proposals/004-automatic-test-network-trading.md)), with its requirements (TRD-21–TRD-23, NFR-18). |
 | Date | 2026-11-09 |
 | Rule | One phase at a time. A phase starts only after the previous phase's acceptance report is approved. |
 
@@ -39,11 +39,12 @@ Requirement IDs (MD-, GLD-, TA-, SMC-, AI-, VIZ-, UI-, WH-, AL-, WD-, SEC-, ENG-
 | 11 | Whale Tracker | M | Exchange-flow view and on-chain monitoring |
 | 12 | Historical analytics and replay UI | M | Outcome statistics, replay comparison, exports |
 | 15 | Exchange test networks | L | Orders on Binance's Spot Test Network, with test funds, from the Practice Trading page; keys made and kept on the server; Coinbase format checks. Approved 2026-11-22. |
+| 17 | Automatic trading on the test network | M | For users who switch it on, each automatic practice buy is also placed on Binance's Spot Test Network, with its exit held by the test exchange; test funds only. Approved 2026-11-22. |
 | 13 | Hardening and release | L | Security review, load and soak tests, signed desktop builds, operations docs |
 
 Sizes are relative (M ≈ 1×, L ≈ 1.5–2×, XL ≈ 2.5–3×). Calendar estimates come with the Phase 1 plan, once team size is known.
 
-**Order of work (amended 2026-11-13 and 2026-11-15).** The rows above are in the order they are built: 0–8, then 14, then 16, then 9–12, then 15 if approved, then 13. Phase numbers are names: the new phases got new numbers so that nothing already written had to be renumbered. Phase 13 stays last so that its security review, load test and soak test cover trading.
+**Order of work (amended 2026-11-13, 2026-11-15 and 2026-11-22).** The rows above are in the order they are built: 0–8, then 14, then 16, then 9–12, then 15, then 17, then 13. Phase numbers are names: the new phases got new numbers so that nothing already written had to be renumbered. Phase 13 stays last so that its security review, load test and soak test cover trading.
 
 ---
 
@@ -324,7 +325,7 @@ Built after Phase 14 is accepted and before Phase 9 ([proposal 002](../proposals
 - Server-side limits (order value, open orders, the day's loss) and an admin kill switch.
 - A "Test network: test funds" banner, the test network's own prices on the ticket, and handling of the test network's resets.
 - Coinbase Advanced Trade order formats checked against its sandbox. A local stand-in of the test network for integration tests and CI.
-- Not in Phase 15: a stop and target on test-network buys, automatic trading on the test network, and "Practise this setup" there.
+- Not in Phase 15: a stop and target on test-network buys, automatic trading on the test network, and "Practise this setup" there. Phase 17 adds automatic trading there, with an exit on each automatic buy.
 
 | # | Criterion | Covers |
 |---|---|---|
@@ -338,6 +339,34 @@ Built after Phase 14 is accepted and before Phase 9 ([proposal 002](../proposals
 | 15.8 | The banner is on every test-network screen; the ticket shows the test network's price and the confirmation; axe finds no serious violations and it works from the keyboard | TRD-17, NFR-10 |
 | 15.9 | A venue reset (simulated on the stand-in) marks the lost open orders "reset by the venue" and tells the user | TRD-18 |
 | 15.10 | The Coinbase order requests and the sandbox's responses match the formats the adapter reads and writes (recorded once from the sandbox, then checked in unit tests) | TRD-20 |
+
+## Phase 17 — Automatic trading on the test network
+
+Built after Phase 15 and before Phase 13 ([proposal 004](../proposals/004-automatic-test-network-trading.md), approved 2026-11-22). Test funds only: no real money, production order endpoints still forbidden everywhere, and the AI never decides an order. The practice trader's rules decide; the test network gets the same buys.
+
+**Scope**
+
+- ADR 028: automatic orders on the test network: the exit order and its reconciliation, and the price-gap check.
+- A second switch, "Also on the test network", beside the user's automatic practice rules (`trading.strategies`, versioned and audited): off by default, with a confirmation, and available only with automatic practice trading on the Binance account and a verified test-network key.
+- In the broker: each automatic practice buy of such a user is handed to the test-network desk. The desk checks the pair, the gap between the two prices (at most 1 %), the test network's limits, the kill switch and the balance, then places the same limit buy, or records "not sent" with the reason in the decision log.
+- The desk cancels the buy when its setup ends, and once it fills places the exit as an order list on the test exchange (a stop that sells at market at the invalidation and a limit sell at target 1, one cancelling the other). It sells at market if the exit is refused because a level has passed, and places a missing exit after any reconnect or restart. The order-list endpoint joins the adapter, its stand-in and the reconciliation; no limit refuses an exit.
+- Automatic test-network orders marked `source = 'auto'`, with their setup, decision and order list; "Automatic" and "No exit" on the test-network page; the decision log says whether each buy went to the test network.
+- Alert kinds for automatic test-network buys placed and filled, exits filled, and buys not sent.
+
+| # | Criterion | Covers |
+|---|---|---|
+| 17.1 | With both switches on, a setup the practice trader buys becomes a test-network limit buy at the setup's entry for the rule's amount, and its decision says so. With the test-network switch off, or no verified key, nothing is sent and the decision says why. End to end on the stand-in, and on the live test network as the test account | TRD-21, TRD-22 |
+| 17.2 | When the buy fills, in whole or in part, the test exchange holds the exit: a stop at the invalidation and a limit sell at target 1, one cancelling the other, for the quantity bought less the fee. When one half fills, the other is cancelled and the trade closes. On the stand-in and live | TRD-21 |
+| 17.3 | A buy is cancelled when its setup expires or is invalidated before it fills. A part-filled buy's rest is cancelled, and its exit covers what was bought | TRD-21 |
+| 17.4 | The checks hold: the 1 % price gap, the order value, the open orders and the day's loss for buys; no limit refuses an exit; nothing is sent while the kill switch is on (unit and property tests) | TRD-21 |
+| 17.5 | Cuts and restarts at each step (buy sent, buy filled, exit sent): never a second buy or a second exit, and a missing exit for a filled buy is placed (on the stand-in) | TRD-23 |
+| 17.6 | The stop button cancels every automatic order on both accounts, exits included, within 5 s. The kill switch cancels them and blocks new ones, and the trades show "No exit" | TRD-21 |
+| 17.7 | Every automatic test-network order is labelled "Automatic", linked to its setup, audited with the rules version and the price gap, and alerted | TRD-22 |
+| 17.8 | NFR-18 is measured and met | NFR-18 |
+| 17.9 | Only the broker sends automatic orders, and only to the test hosts. The no-trading check allows the order-list endpoint only in the test-network adapter, and planted violations fail | TRD-05, TRD-14 |
+| 17.10 | The switch and the labels carry the test-network banner. axe finds no serious violations, and they work from the keyboard, the switch's confirmation included | TRD-17, NFR-10 |
+
+The live parts of 17.1 and 17.2 need the test account's API key, as Phase 15's live run does.
 
 ## Phase 13 — Hardening and release
 
@@ -374,6 +403,7 @@ Built after Phase 14 is accepted and before Phase 9 ([proposal 002](../proposals
 | Practice buying and selling with simulated orders, labelled, without any exchange connection | 14.1–14.7, 14.10 |
 | Automatic practice trading under a user's own rules and limits, logged, labelled and audited | 16.1–16.7 |
 | Orders on Binance's Spot Test Network with test funds, keys kept on the server, limits and a kill switch, no production exchange reachable | 15.1–15.10 |
+| Automatic trading on the test network, with each exit held by the test exchange, labelled and audited | 17.1–17.7, 17.9 |
 | Web and desktop | 1.3, 1.8, 8.2, 13.5 |
 | Recovery from network interruptions | 2.4, 2.6, 8.4 |
 | Automated tests and deployment documentation | 1.2, 13.6 |
