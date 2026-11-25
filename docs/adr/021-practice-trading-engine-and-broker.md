@@ -92,6 +92,7 @@ It is the only writer of fills and balances, and it has no venue client.
 - One active instance holds `lease:broker`, with a fencing epoch; a standby waits.
 - The analyzer's lease class moves to `@cip/observability` so both can use it, since apps must not import each other.
 - Every transaction checks the epoch against `trading.broker_state`, so a former holder cannot write.
+- A lease that lapsed (a pause longer than its TTL) and was taken again under a new epoch is a new takeover: the instance stands down, then loads again from what is stored. Its probe says degraded when the input loop finishes no pass, or a lease check does not finish, for a minute. As built 2026-11-25, after the input loop ended silently on such a lapse on 2026-11-23 and the broker looked healthy for 38 h.
 
 **Inputs**:
 - `practice:commands`: place, cancel and reset, appended by the api after it stores the order or request.

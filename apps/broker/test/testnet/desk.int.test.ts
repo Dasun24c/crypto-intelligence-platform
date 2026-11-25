@@ -13,6 +13,7 @@ import {
 import { TESTNET_COMMANDS_STREAM } from '@cip/contracts/testnet-commands';
 import { createDb, type TestnetOrderRow, testnetSealLabel, verifyAuditChain } from '@cip/db';
 import type { Logger } from '@cip/observability';
+import { LeaseLost } from '../../src/store.ts';
 import { TestnetDesk } from '../../src/testnet/desk.ts';
 import { testnetEndpoints } from '../../src/testnet/hosts.ts';
 import { loadSealingKey } from '../../src/testnet/keys.ts';
@@ -553,6 +554,37 @@ describe('no duplicate and no lost order (criterion 15.2)', () => {
     expect(c!.reconciledAt! - c!.since!).toBeLessThanOrEqual(10_000);
     await annotate(`after the restart: reconciled ${c!.reconciledAt! - c!.since!} ms after connecting`);
     expect(Date.now() - started).toBeLessThan(15_000);
+  }, 60_000);
+
+  it('stopped and started again at once under a newer epoch (the broker’s lease lapsed and was taken again): it keeps working, and a write refused under the older epoch never stops it', async () => {
+    const id = await place(alice, { quantity: '0.001', limitPrice: '60000.07' });
+    await until(
+      'open',
+      () => order(id),
+      (r) => r.status === 'open',
+    );
+    const stopping = active.deactivate();
+    epoch += 1;
+    await owner.updateTable('trading.broker_state').set({ lease_epoch: epoch }).where('id', '=', 1).execute();
+    await active.activate(epoch);
+    await stopping;
+    expect(active.active).toBe(true);
+    // A write begun under the older epoch reaches the store after the new start, and is refused.
+    (active as unknown as { fail(what: string, err: unknown): void }).fail(
+      'an older write',
+      new LeaseLost(epoch - 1),
+    );
+    expect(active.active).toBe(true);
+    // Its loop and queues are its own: the order's fill is taken up as before.
+    sim.trade('BTCUSDT', 'SELL', '0.001', '60000.07');
+    sameAsVenue(
+      await until(
+        'filled after the new start',
+        () => order(id),
+        (r) => r.status === 'filled',
+        20_000,
+      ),
+    );
   }, 60_000);
 });
 

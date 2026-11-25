@@ -39,6 +39,14 @@ const EVENTS_MAXLEN = '100000';
 const HEALTH_EVERY_MS = 1_000;
 const REFRESH_EVERY_MS = 30_000;
 const CURSORS_EVERY_MS = 5_000;
+/**
+ * The input loop finishes a pass at least once per blocking read (1 s) when it is idle: a minute
+ * without one means it has stopped (2026-11-23: it ended silently when the lease lapsed and was taken
+ * again, and the broker looked healthy for 38 h).
+ */
+const STALL_MS = 60_000;
+/** The most a re-take waits for the test-network desk to stop before carrying on (ms). */
+const DESK_STOP_MS = 10_000;
 
 /** A name-based UUID (SHA-1, version 5 layout): the same name always gives the same id, so a replay does too. */
 export function nameId(name: string): string {
@@ -79,6 +87,8 @@ export interface BrokerOptions {
    * Null when the test network is switched off.
    */
   testnet?: TestnetDesk | null;
+  /** How long the input loop may go without finishing a pass before the probe says degraded (ms). */
+  stallMs?: number;
 }
 
 /**
@@ -108,6 +118,20 @@ export class Broker {
   private dirtyTrades = new Map<string, string>();
   private timers: NodeJS.Timeout[] = [];
   private loop: Promise<void> | null = null;
+  /** The epoch the loaded state and the input loop belong to; null while standing by. */
+  private epoch: number | null = null;
+  /** Passes the input loop has finished (a read and what it read), and the count last seen. */
+  private passes = 0;
+  private passesSeen = 0;
+  /**
+   * Health ticks (one a second) without a new pass while active, and with a lease check still
+   * running. Ticks, not clock time: a host that slept has not stalled.
+   */
+  private quietLoop = 0;
+  private quietCheck = 0;
+  private stallTold = false;
+  /** A lease tick is running: the next one waits its turn rather than overlapping. */
+  private ticking = false;
   private stopping = false;
   private lastError: string | null = null;
   private readonly latency: Histogram | undefined;
@@ -149,7 +173,7 @@ export class Broker {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     await this.loop;
-    await this.o.testnet?.deactivate();
+    await this.stopDesk();
     await this.flushCursors();
     await this.lease.release();
     this.engine = null;
@@ -158,6 +182,8 @@ export class Broker {
 
   probe(): HeartbeatProbe {
     if (this.lastError) return { status: 'degraded', detail: this.lastError };
+    const stall = this.stall();
+    if (stall) return { status: 'degraded', detail: `${stall.what} for ${stall.seconds} s` };
     return {
       status: 'ok',
       detail: this.active
@@ -169,16 +195,62 @@ export class Broker {
   // ----- lease and state -----
 
   private async leaseTick(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || this.ticking) return;
+    this.ticking = true;
     try {
       const was = this.active;
       const held = await this.lease.refresh();
-      if (held && !was) await this.takeOver();
+      if (held && was && this.lease.epoch !== this.epoch) {
+        // The lease lapsed (a pause longer than its TTL, such as the host sleeping) and was taken
+        // again under a new epoch. Another instance may have held it in between, and the input loop
+        // ends with its old epoch: stand down, then take over again from what is stored.
+        this.o.log.warn(
+          { from: this.epoch, to: this.lease.epoch },
+          'the broker lease lapsed and was taken again; reloading',
+        );
+        await this.standDown('the lease lapsed');
+        if (!this.stopping) await this.takeOver();
+      } else if (held && !was) await this.takeOver();
       else if (!held && was) this.drop('the lease was lost');
     } catch (err) {
       this.o.log.error({ err }, 'broker lease check failed');
       this.drop('lease check failed');
+    } finally {
+      this.ticking = false;
     }
+  }
+
+  /**
+   * Stands down and waits for the input loop to end and the test-network desk to stop (at most
+   * DESK_STOP_MS), so a new takeover never runs beside the old one.
+   */
+  private async standDown(reason: string): Promise<void> {
+    this.drop(reason);
+    await this.loop?.catch(() => undefined);
+    this.loop = null;
+    await this.stopDesk();
+  }
+
+  /**
+   * Stops the test-network desk, or waits for the stop already under way, for at most DESK_STOP_MS:
+   * a venue call that never answers cannot hold the broker up.
+   */
+  private async stopDesk(): Promise<void> {
+    if (this.o.testnet) await atMost(this.o.testnet.deactivate(), DESK_STOP_MS);
+  }
+
+  /**
+   * What has not moved for longer than STALL_MS (counted in health ticks), and for how long: a lease
+   * check (a takeover or a stand-down) still running, or the input loop while active. Null when both move.
+   */
+  private stall(): { what: string; seconds: number } | null {
+    const ticks = Math.ceil((this.o.stallMs ?? STALL_MS) / HEALTH_EVERY_MS);
+    const seconds = (n: number) => Math.round((n * HEALTH_EVERY_MS) / 1000);
+    if (this.quietCheck > ticks)
+      return { what: 'the lease check has not finished', seconds: seconds(this.quietCheck) };
+    if (this.quietLoop > ticks)
+      return { what: 'the input loop has not moved', seconds: seconds(this.quietLoop) };
+    return null;
   }
 
   /** Loads the accounts, live orders and automatic trading, journals them, and starts reading. */
@@ -202,6 +274,9 @@ export class Broker {
       if (!this.tradeCursors.has(id))
         this.tradeCursors.set(id, await this.streamEnd(this.market.streamOf(id)));
     this.lastError = null;
+    this.epoch = epoch;
+    this.quietLoop = 0;
+    this.stallTold = false;
     this.o.log.info(
       { epoch, accounts: this.accounts.size, orders: this.engine?.liveOrders().length ?? 0 },
       'broker active',
@@ -237,6 +312,7 @@ export class Broker {
     this.o.log.warn({ reason }, 'broker stands down');
     this.engine = null;
     this.trader = null;
+    this.epoch = null;
     void this.o.testnet?.deactivate();
   }
 
@@ -255,11 +331,28 @@ export class Broker {
   }
 
   private async refreshHealth(): Promise<void> {
+    this.countQuiet();
     try {
       await this.market.refreshHealth();
     } catch (err) {
       this.o.log.warn({ err }, 'practice health refresh failed');
     }
+  }
+
+  /** Counts this health tick toward a stall, and says once when something has stalled. */
+  private countQuiet(): void {
+    const moved = this.passes !== this.passesSeen;
+    this.passesSeen = this.passes;
+    this.quietLoop = this.active && !moved ? this.quietLoop + 1 : 0;
+    this.quietCheck = this.ticking ? this.quietCheck + 1 : 0;
+    const stall = this.stall();
+    if (stall && !this.stallTold) {
+      this.stallTold = true;
+      this.o.log.error(
+        { seconds: stall.seconds, epoch: this.epoch },
+        `the broker has stalled: ${stall.what}`,
+      );
+    } else if (!stall) this.stallTold = false;
   }
 
   private async flushCursors(): Promise<void> {
@@ -312,7 +405,10 @@ export class Broker {
         await sleep(1_000);
         continue;
       }
-      if (!res) continue;
+      if (!res) {
+        this.passes += 1;
+        continue;
+      }
       // One order across streams: Valkey's stream ids share one clock.
       const entries = res
         .flatMap(([stream, list]) => list.map(([id, fields]) => ({ stream, id, fields: toFields(fields) })))
@@ -334,7 +430,10 @@ export class Broker {
           break;
         }
       }
+      this.passes += 1;
     }
+    if (!this.stopping && this.engine && this.epoch === epoch)
+      this.o.log.error({ epoch }, 'the practice input loop ended while the broker is active');
   }
 
   private async reload(epoch: number): Promise<void> {
@@ -795,3 +894,15 @@ function toFields(list: string[]): Record<string, string> {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Waits for `work` to settle, for at most `ms`. */
+async function atMost(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    work.catch(() => undefined),
+    new Promise<void>((done) => {
+      timer = setTimeout(done, ms);
+    }),
+  ]);
+  clearTimeout(timer);
+}

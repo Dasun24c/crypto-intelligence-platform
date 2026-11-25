@@ -30,7 +30,8 @@ import {
 
 /** A newer lease epoch has written: this instance must stop (ADR 021, fencing). */
 export class LeaseLost extends Error {
-  constructor() {
+  /** @param epoch The epoch the refused write was made under. */
+  constructor(readonly epoch: number | null = null) {
     super('another broker instance holds a newer lease');
   }
 }
@@ -448,7 +449,7 @@ export class BrokerStore {
       .where('id', '=', 1)
       .where('lease_epoch', '<=', String(epoch))
       .executeTakeFirst();
-    if (Number(r.numUpdatedRows) !== 1) throw new LeaseLost();
+    if (Number(r.numUpdatedRows) !== 1) throw new LeaseLost(epoch);
   }
 
   /** The state the engine loaded when this instance took the lease: the first entry a replay starts from. */
@@ -644,7 +645,7 @@ export async function fence(trx: Kysely<Database>, epoch: number): Promise<void>
     .where('id', '=', 1)
     .forUpdate()
     .executeTakeFirstOrThrow();
-  if (Number(row.lease_epoch) > epoch) throw new LeaseLost();
+  if (Number(row.lease_epoch) > epoch) throw new LeaseLost(epoch);
 }
 
 async function writeCursors(trx: Kysely<Database>, cursors: Cursors): Promise<void> {

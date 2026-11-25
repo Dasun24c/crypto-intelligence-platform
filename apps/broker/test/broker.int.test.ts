@@ -1179,4 +1179,95 @@ describe('automatic practice trading in the broker (ADR 022, Phase 16)', () => {
     expect(rows.some((r) => r.kind === 'strategy') && rows.some((r) => r.kind === 'setup')).toBe(true);
     for (const run of runs) expect(replayJournal(run, opts)).toMatchObject({ mismatchAt: null });
   });
+
+  // 2026-11-23: the input loop ended silently when the lease lapsed during a host sleep and was taken
+  // again under a new epoch; the broker looked healthy for 38 h while nothing was read.
+  const leaseEpoch = async () =>
+    Number(
+      (await owner.selectFrom('trading.broker_state').select('lease_epoch').executeTakeFirstOrThrow())
+        .lease_epoch,
+    );
+  async function freshMarket() {
+    await feeds('connected');
+    await redis.set(
+      `book:${BTC}`,
+      JSON.stringify({
+        instrumentId: BTC,
+        ts: Date.now(),
+        bids: [['99.90', '5']],
+        asks: [['100.00', '5']],
+        coverageBps: 50,
+      }),
+    );
+  }
+
+  it('keeps taking inputs after its lease lapses and is taken again (a pause past the TTL): it reloads under the new epoch', async () => {
+    await freshMarket();
+    const taken = async () => Number(await redis.get('lease:broker:epoch'));
+    const before = await taken();
+    // As if the host slept past the lease's 15 s: the key is gone when the broker next renews it,
+    // and it takes the lease again under a new epoch.
+    await redis.del('lease:broker');
+    await expect.poll(taken, { timeout: 20_000, interval: 200 }).toBeGreaterThan(before);
+    // Past the input loop's next lease check (it reads for 100 ms at a time here).
+    await new Promise((r) => setTimeout(r, 1_000));
+    await freshMarket();
+    const id = await place({ quantity: '0.1' });
+    expect(await settled(id, ['filled'])).toMatchObject({ filled_quantity: '0.1' });
+    // It took over again: its writes carry the new epoch.
+    await expect.poll(leaseEpoch, { timeout: 10_000, interval: 200 }).toBe(await taken());
+    expect(first.active).toBe(true);
+    expect(first.probe().status).toBe('ok');
+  });
+
+  it('says degraded when the input loop or its lease check stops moving, and ok once it moves again', async () => {
+    const reader = new Redis(inject('redisUrl'));
+    readers.push(reader);
+    const stalling = new Broker({
+      db: brokerDb,
+      redis,
+      reader,
+      log,
+      instance: 'broker-stall',
+      blockMs: 100,
+      refreshMs: 500,
+      stallMs: 1_500,
+    });
+    await first.stop();
+    await stalling.start();
+    await expect.poll(() => stalling.active, { timeout: 15_000, interval: 200 }).toBe(true);
+    expect(stalling.probe().status).toBe('ok');
+
+    const ended = randomUUID();
+    const entry = await publish(transition(ended, { to: 'resolved', resolution: 'invalidated' }));
+    await expect
+      .poll(
+        async () =>
+          (await owner.selectFrom('trading.broker_state').select('setups_cursor').executeTakeFirstOrThrow())
+            .setups_cursor,
+        { timeout: 15_000, interval: 200 },
+      )
+      .toBe(entry);
+    expect(stalling.probe().status).toBe('ok');
+
+    // Its reads stop (Valkey closed to its reader): degraded, saying so; back to ok once it reads again.
+    reader.disconnect();
+    await expect
+      .poll(() => stalling.probe(), { timeout: 10_000, interval: 200 })
+      .toMatchObject({ status: 'degraded', detail: expect.stringContaining('has not moved') });
+    await reader.connect();
+    await expect.poll(() => stalling.probe().status, { timeout: 10_000, interval: 200 }).toBe('ok');
+
+    // Its lease check stops (Valkey takes no writes for 10 s; a check starts every 5 s): degraded,
+    // saying so; ok once the check ends.
+    await redis.call('CLIENT', 'PAUSE', '10000', 'WRITE');
+    await expect
+      .poll(() => stalling.probe(), { timeout: 12_000, interval: 200 })
+      .toMatchObject({ status: 'degraded', detail: expect.stringContaining('lease check') });
+    await expect.poll(() => stalling.probe().status, { timeout: 12_000, interval: 200 }).toBe('ok');
+
+    await stalling.stop();
+    await first.start();
+    await expect.poll(() => first.active, { timeout: 15_000, interval: 200 }).toBe(true);
+  });
 });

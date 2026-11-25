@@ -142,6 +142,8 @@ export class TestnetDesk {
   private killChangedAt: number | null = null;
   private limits: TestnetLimits = DEFAULT_TESTNET_LIMITS;
   private loop: Promise<void> | null = null;
+  /** The last stop, while it finishes: a second stop waits for it. */
+  private stopped: Promise<void> = Promise.resolve();
   private cursorChain: Promise<void> = Promise.resolve();
   private timers: NodeJS.Timeout[] = [];
   private lastError: string | null = null;
@@ -198,9 +200,12 @@ export class TestnetDesk {
     this.loop = this.run(epoch);
   }
 
-  /** Stops with the lease (or at shutdown): closes every connection; nothing is sent afterwards. */
+  /**
+   * Stops with the lease (or at shutdown): closes every connection; nothing is sent afterwards. A
+   * second call waits for the stop under way.
+   */
   async deactivate(): Promise<void> {
-    if (this.epoch === null) return;
+    if (this.epoch === null) return this.stopped;
     this.epoch = null;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
@@ -209,10 +214,20 @@ export class TestnetDesk {
     this.market?.stop();
     this.market = null;
     this.venueReady = null;
-    await this.loop?.catch(() => undefined);
-    this.loop = null;
+    this.stopped = this.drain(this.loop);
+    return this.stopped;
+  }
+
+  /**
+   * Waits for the stopped loop and the queued work to end. The broker may start the desk again
+   * before they have (its lease lapsed and was taken again): the newer start's loop and queues are
+   * left alone.
+   */
+  private async drain(loop: Promise<void> | null): Promise<void> {
+    await loop?.catch(() => undefined);
+    if (this.loop === loop) this.loop = null;
     await Promise.allSettled([...this.queues.values()]);
-    this.queues.clear();
+    if (this.epoch === null) this.queues.clear();
   }
 
   /** A line for the broker's health probe. */
@@ -224,6 +239,15 @@ export class TestnetDesk {
 
   private fail(what: string, err: unknown): void {
     if (err instanceof LeaseLost) {
+      // A write begun before the broker took its lease again (it lapsed) is refused, as it must be;
+      // the desk carries on under the newer epoch.
+      if (err.epoch !== null && this.epoch !== null && err.epoch < this.epoch) {
+        this.o.log.warn(
+          { refused: err.epoch, epoch: this.epoch },
+          'a test-network write from an older lease was refused',
+        );
+        return;
+      }
       this.o.log.warn('the test-network desk stands down: a newer broker holds the lease');
       void this.deactivate();
       return;
