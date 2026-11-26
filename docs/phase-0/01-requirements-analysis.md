@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13 for revision 4 (practice trading), 2026-11-15 for revision 5 (automatic practice trading), 2026-11-22 for revision 7 (exchange test networks), and 2026-11-22 for revision 8 (automatic trading on the test network). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13 for revision 4 (practice trading), 2026-11-15 for revision 5 (automatic practice trading), 2026-11-22 for revision 7 (exchange test networks), 2026-11-22 for revision 8 (automatic trading on the test network), and 2026-11-25 for revision 9 (simulated futures). |
 | Phase | 0 — Analysis and design |
 | Date | 2026-11-09 |
 | Source | [REQUIREMENTS.md](../../REQUIREMENTS.md), revision 3; revision 4 (practice trading, [proposal 001](../proposals/001-trading.md)) approved 2026-11-13; revision 5 (automatic practice trading, [proposal 002](../proposals/002-automatic-practice-trading.md)) approved 2026-11-15; revision 7 (exchange test networks, decision T5 of [proposal 001](../proposals/001-trading.md)) approved 2026-11-22; revision 8 (automatic trading on the test network, [proposal 004](../proposals/004-automatic-test-network-trading.md)) approved 2026-11-22 |
@@ -95,7 +95,7 @@ Each requirement gets a stable ID. Tests and acceptance reports reference these 
 | SEC-01 | Credentials protected; the AI key stays on the backend; no exchange secrets in clients | §10 | 1 onward |
 | SEC-02 | Authentication, RBAC authorization, audit logging | §10 | 1 |
 | SEC-03 | AI output validation | §10 | 9 |
-| SEC-04 | No real-money trading; no order reaches a production exchange; no deposits, withdrawals or transfers. Simulated practice orders are allowed from revision 4 (TRD-01–08), automatic ones under a user's own rules from revision 5 (TRD-09–11), orders on Binance's Spot Test Network, with test funds, from revision 7 (TRD-12–20), and automatic ones there, under the same rules, from revision 8 (TRD-21–23). | §3.1, §10 | All |
+| SEC-04 | No real-money trading; no order reaches a production exchange; no deposits, withdrawals or transfers. Simulated practice orders are allowed from revision 4 (TRD-01–08), automatic ones under a user's own rules from revision 5 (TRD-09–11), orders on Binance's Spot Test Network, with test funds, from revision 7 (TRD-12–20), automatic ones there, under the same rules, from revision 8 (TRD-21–23), and simulated futures on practice balances from revision 9 (TRD-24–28). | §3.1, §10 | All |
 | ENG-01 | Monorepo, clean architecture, typed contracts, migrations, environment configuration, structured logging, automated tests, Docker, CI/CD, documentation including the SMC rulebook | Engineering | 1 onward |
 
 ### Practice trading (revision 4)
@@ -110,7 +110,7 @@ Each requirement gets a stable ID. Tests and acceptance reports reference these 
 | TRD-06 | Every practice screen and result is labelled as simulated; results are never presented as expected performance | §11 | 14 |
 | TRD-07 | Orders are refused when the pair's data is delayed or has a gap, or the pair is halted | §11 | 14 |
 | TRD-08 | Each user reaches only their own practice account; every order action is audited; practice alerts go through the alert pipeline | §8, §11 | 14 |
-| TRD-09 | Automatic practice trading: per-user rules (account, pairs, patterns, minimum checklist score, minimum reward for the risk, risk per trade) and limits (open trades, one per pair, orders per day, daily loss); off by default; a stop that switches it off and cancels its orders. It acts on confirmed bullish setups only; never on the AI's output | §11 (revision 5) | 16 |
+| TRD-09 | Automatic practice trading: per-user rules (account, pairs, patterns, minimum checklist score, minimum reward for the risk, risk per trade) and limits (open trades, one per pair, orders per day, daily loss); off by default; a stop that switches it off and cancels its orders. On the spot account it acts on confirmed bullish setups only (on the futures account, see TRD-27, revision 9); never on the AI's output | §11 (revision 5) | 16 |
 | TRD-10 | Every automatic decision is logged with its reason; every automatic order is labelled "Automatic", audited with its setup and rules version, and alerted; rule changes are audited | §11 (revision 5) | 16 |
 | TRD-11 | Automatic decisions are deterministic: the same setups, market data and rules give the same decisions and fills on replay | §11 (revision 5) | 16 |
 
@@ -135,6 +135,16 @@ Each requirement gets a stable ID. Tests and acceptance reports reference these 
 | TRD-21 | Automatic trading on the test network: a per-user switch, off by default, needing automatic practice trading on the Binance account and a verified key. Each automatic practice buy is also placed there: the same limit buy at the setup's entry, for the rule's amount (a fixed amount, or the calculator's size capped by the order value limit), unless the gap between the two prices is over 1 %, or a test-network limit, the kill switch or the balance refuses it. Cancelled when the setup ends before it fills. Once filled, an exit held by the venue (a stop that sells at market at the invalidation and a limit sell at target 1, one cancelling the other) for the quantity bought less the fee; sold at market if the venue refuses the exit because its price has passed a level. No limit refuses an exit; the stop control and the kill switch cancel exits | §3.1, §11 (revision 8) | 17 |
 | TRD-22 | Every automatic test-network order is labelled "Automatic", linked to its setup and practice decision, and audited with the rules version and the gap between the two prices; each practice decision records whether it went to the test network, or why not; its orders, fills and refusals raise alerts | §11 (revision 8) | 17 |
 | TRD-23 | Cuts and restarts never make a second automatic buy or a second exit, and never lose an exit: after any reconnect or restart the platform reconciles order lists too, and places an exit that is missing for a filled automatic buy; a venue reset marks automatic trades "reset by the venue" | §11 (revision 8) | 17 |
+
+### Simulated futures (revision 9)
+
+| ID | Requirement | Spec | Phase |
+|---|---|---|---|
+| TRD-24 | A simulated futures practice account per user, on Binance: its own balance (10,000 USDT by default), audited reset and history. One position per pair, long or short, on isolated margin with 1×–5× leverage (1× by default), fixed when the position opens | §11 (revision 9) | 18 |
+| TRD-25 | Futures orders: market and limit orders to open a long or a short, to add to it or to close it (reduce only), an attached stop and target that cancel each other, and cancelling. A confirmation shows the side, leverage, margin, value, liquidation price and fees. Fills follow TRD-03 on Binance's live spot trades and order books, for both sides; fees are configurable and stored with every fill. Deterministic and replayable | §11 (revision 9) | 18 |
+| TRD-26 | Margin, liquidation and results: margin is the value divided by the leverage. The liquidation price is shown (maintenance margin 0.5 % by default, configurable), and a trade through it closes the position at market, marked "Liquidated", with the loss capped at the margin. No funding payments. The ledger always reconciles. Every futures screen carries the futures label and states the simulation's limits (spot prices, no funding, one maintenance rate) | §8, §11 (revision 9) | 18 |
+| TRD-27 | Automatic futures trading: its own switch, off by default, and its own rules (TRD-09's, plus the directions and the leverage) and limits. Longs on confirmed bullish setups and shorts on confirmed bearish ones, with the skip reasons "direction" and "liquidation". A limit order at the entry with a stop and a target, cancelled when the setup ends first; the fixed amount is the margin. The stop control cancels unfilled entries within 5 s and keeps the open positions' stops and targets; "Close all" closes them at market. Logged, labelled, audited and alerted as TRD-10; deterministic as TRD-11 | §11 (revision 9) | 18 |
+| TRD-28 | Spot stays as it is. No futures order is sent to any test network or exchange, and the test network's automatic switch belongs to automatic spot trading only | §11 (revision 9) | 18 |
 
 ## 4. Non-functional requirements (proposed targets)
 
@@ -163,9 +173,11 @@ The spec asks for "maintainable, secure, scalable and reliable" without numbers.
 
 > **NFR-02, decided 2026-11-11.** "Candle close" is the moment the candle is final in the platform, which is when the ingestor announces it. For Coinbase that is 2 s after the minute boundary, because of the late-trade grace. See the [implementation plan, Phase 3](08-implementation-plan.md#phase-3--technical-analysis).
 
+> **NFR-16 and NFR-17, revision 9.** They cover futures too. A futures order's fill, and a liquidation's, is published p95 ≤ 1 s after the order is submitted or the trade that fills or crosses it arrives. An automatic futures order is placed p95 ≤ 2 s after its setup is confirmed.
+
 ## 5. Out of scope for the initial release
 
-- Real-money orders, exchange accounts, or anything that moves money, automatic or not. Simulated practice trading is in scope from revision 4 (§11, TRD-01–08), automatic practice trading from revision 5 (TRD-09–11), orders on Binance's Spot Test Network, with test funds, from revision 7 (TRD-12–20), and automatic ones there, under the same rules, from revision 8 (TRD-21–23). Production exchanges stay out.
+- Real-money orders, exchange accounts, or anything that moves money, automatic or not. Simulated practice trading is in scope from revision 4 (§11, TRD-01–08), automatic practice trading from revision 5 (TRD-09–11), orders on Binance's Spot Test Network, with test funds, from revision 7 (TRD-12–20), automatic ones there, under the same rules, from revision 8 (TRD-21–23), and simulated futures, on practice balances only, from revision 9 (TRD-24–28). Production exchanges stay out, and so do futures on any test network or exchange.
 - Strategy backtesting with profit and loss, fees or slippage. Setup outcomes are tracked in R multiples only, and practice trading only moves forward in time.
 - Mobile apps.
 - A public, multi-tenant service.

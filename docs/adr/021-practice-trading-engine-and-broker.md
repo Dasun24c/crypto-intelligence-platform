@@ -169,3 +169,7 @@ Three layers:
   - Valkey still has no per-service users: that is Phase 13's.
 - **Stops and targets protect what their buy filled while they were live.** If a target sells out, a later fill of the same buy is not covered. This is noted in the app.
 - **`check:no-trading` is unchanged**, and the broker's package depends on no venue adapter (a dependency rule).
+
+## Changed 2026-11-25: simulated futures (approved, not built)
+
+[Proposal 005](../proposals/005-simulated-futures-long-and-short.md), approved on 2026-11-25, adds simulated futures on the Binance practice account (REQUIREMENTS revision 9, TRD-24–TRD-28). Users can hold long and short positions with 1×–5× leverage on isolated margin, and a liquidation's loss is capped at the margin. Futures fill from the same live trades and books, through the same engine and broker. So "only the platform's own data" still holds, and no futures order leaves the platform. "Practise this setup" will also be offered on bearish setups, as a futures short; the spot ticket stays bullish only. Phase 18 builds it, with ADR 029 for the engine's futures part.

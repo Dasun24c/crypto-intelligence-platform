@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: trading risks R31–R37 and the test-network dependencies ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-22: risks R43–R46 of automatic trading on the test network ([proposal 004](../proposals/004-automatic-test-network-trading.md)). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: trading risks R31–R37 and the test-network dependencies ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-22: risks R43–R46 of automatic trading on the test network ([proposal 004](../proposals/004-automatic-test-network-trading.md)). Amended 2026-11-25: risks R47–R50 of simulated futures ([proposal 005](../proposals/005-simulated-futures-long-and-short.md)). |
 | Date | 2026-11-09 |
 | Review | At the end of every phase, as part of its acceptance report |
 
@@ -85,6 +85,15 @@ Likelihood (L) and impact (I) are rated High, Medium or Low.
 | R44 | A filled automatic buy is left without its exit: the exit refused, lost in a cut, or cancelled by the stop or the kill switch | M | L | The exit held by the venue; a missing exit placed again after any reconnect or restart (TRD-23); "No exit" on the page; an alert | 17 |
 | R45 | Automatic test-network trading is taken as a step toward automatic real money | M | H | Real money stays out; it would need proposal 001's stage C conditions and a proposal of its own | 17 onward |
 | R46 | A test-network reset wipes automatic orders and balances mid-trade | H | L | Phase 15's reset handling; such trades marked "reset by the venue"; nothing sent again by itself | 17 |
+
+### Simulated futures (proposal 005, 2026-11-25)
+
+| ID | Risk | L | I | Mitigation | Phase |
+|---|---|---|---|---|---|
+| R47 | Simulated futures differ from a real futures market: spot prices instead of futures prices, no funding payments, and one maintenance margin rate | H | L | Stated on every futures screen; results labelled as simulated; a later test-network proposal would use a real futures market | 18 |
+| R48 | Leverage and short trades are taken as advice, as expected performance, or as a step toward real-money futures | M | H | Labels; results never presented as performance; real money stays out (§10); real-money futures would need a proposal of their own | 18 onward |
+| R49 | A margin or liquidation error leaves a negative balance or a ledger that doesn't reconcile | M | M | Isolated margin with the loss capped at the margin; ledger reconciliation and property tests; replay digests | 18 |
+| R50 | About three times as many automatic trades crowd the daily limits or blur the spot results | L | L | A separate futures account, card, limits and results | 18 |
 
 ## 2. Third-party dependency register
 

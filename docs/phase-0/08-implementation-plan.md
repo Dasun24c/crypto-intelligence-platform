@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: Phase 14 added, and Phase 15 drafted for a later decision ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-15: Phase 16 added ([proposal 002](../proposals/002-automatic-practice-trading.md)). Amended 2026-11-22: Phase 15 approved, with its requirements (TRD-12–TRD-20) and final criteria. Amended 2026-11-22: Phase 17 added ([proposal 004](../proposals/004-automatic-test-network-trading.md)), with its requirements (TRD-21–TRD-23, NFR-18). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: Phase 14 added, and Phase 15 drafted for a later decision ([proposal 001](../proposals/001-trading.md)). Amended 2026-11-15: Phase 16 added ([proposal 002](../proposals/002-automatic-practice-trading.md)). Amended 2026-11-22: Phase 15 approved, with its requirements (TRD-12–TRD-20) and final criteria. Amended 2026-11-22: Phase 17 added ([proposal 004](../proposals/004-automatic-test-network-trading.md)), with its requirements (TRD-21–TRD-23, NFR-18). Amended 2026-11-25: Phase 18 added ([proposal 005](../proposals/005-simulated-futures-long-and-short.md)), with its requirements (TRD-24–TRD-28). |
 | Date | 2026-11-09 |
 | Rule | One phase at a time. A phase starts only after the previous phase's acceptance report is approved. |
 
@@ -40,11 +40,12 @@ Requirement IDs (MD-, GLD-, TA-, SMC-, AI-, VIZ-, UI-, WH-, AL-, WD-, SEC-, ENG-
 | 12 | Historical analytics and replay UI | M | Outcome statistics, replay comparison, exports |
 | 15 | Exchange test networks | L | Orders on Binance's Spot Test Network, with test funds, from the Practice Trading page; keys made and kept on the server; Coinbase format checks. Approved 2026-11-22. |
 | 17 | Automatic trading on the test network | M | For users who switch it on, each automatic practice buy is also placed on Binance's Spot Test Network, with its exit held by the test exchange; test funds only. Approved 2026-11-22. |
+| 18 | Simulated futures | L | Long and short practice trades with 1×–5× leverage on a separate simulated futures account, by hand or automatically (longs on bullish setups, shorts on bearish ones); practice balances only. Approved 2026-11-25. |
 | 13 | Hardening and release | L | Security review, load and soak tests, signed desktop builds, operations docs |
 
 Sizes are relative (M ≈ 1×, L ≈ 1.5–2×, XL ≈ 2.5–3×). Calendar estimates come with the Phase 1 plan, once team size is known.
 
-**Order of work (amended 2026-11-13, 2026-11-15 and 2026-11-22).** The rows above are in the order they are built: 0–8, then 14, then 16, then 9–12, then 15, then 17, then 13. Phase numbers are names: the new phases got new numbers so that nothing already written had to be renumbered. Phase 13 stays last so that its security review, load test and soak test cover trading.
+**Order of work (amended 2026-11-13, 2026-11-15, 2026-11-22 and 2026-11-25).** The rows above are in the order they are built: 0–8, then 14, then 16, then 9–12, then 15, then 17, then 18, then 13. Phase numbers are names: the new phases got new numbers so that nothing already written had to be renumbered. Phase 13 stays last so that its security review, load test and soak test cover trading.
 
 ---
 
@@ -368,11 +369,54 @@ Built after Phase 15 and before Phase 13 ([proposal 004](../proposals/004-automa
 
 The live parts of 17.1 and 17.2 need the test account's API key, as Phase 15's live run does.
 
+## Phase 18 — Simulated futures
+
+Built after Phase 17 and before Phase 13 ([proposal 005](../proposals/005-simulated-futures-long-and-short.md), approved 2026-11-25). Practice balances only: no futures order leaves the platform, nothing new connects out, no real money moves, and the AI never decides an order.
+
+**Scope**
+
+- ADR 029, the futures engine: positions, margin and liquidation, fills for both sides, and the auto-trader's directions.
+- Binance's base-tier USDⓈ-M futures fees, read once from Binance's fee page with your OK before the work starts. They are stored as admin settings, with the maintenance margin rate (0.5 % by default).
+- In the practice engine (`packages/paper-engine`), a futures account kind with:
+  - positions: one per pair, long or short, on isolated margin, with 1×–5× leverage fixed at opening;
+  - orders that open, add to and reduce positions, and attached stops and targets for both sides;
+  - liquidation on a trade through the liquidation price, with the loss capped at the margin;
+  - ledger reasons for margin, realised results and liquidations.
+
+  It stays pure, deterministic and replayable, like the spot engine.
+- Migrations: the account kind, the positions table, the order and ledger columns, the strategy's kind, directions and leverage, and the decision's direction.
+- In the auto-trader, a strategy per account kind, so a user can run spot and futures automatic trading at once. A futures strategy:
+  - opens longs on bullish setups and shorts on bearish ones, as its directions allow;
+  - has the new skip reasons "direction" and "liquidation";
+  - spends the fixed amount as margin;
+  - has a stop control that cancels unfilled entries and keeps the open positions' stops and targets, plus "Close all".
+- API: `/practice/futures/*` (account, positions, orders, closing and reset), and the futures automatic rules, switch, stop and "Close all".
+- App:
+  - a "Futures (simulated)" tab on the Practice Trading page, with the ticket (long or short, leverage, size, stop and target), the positions with their liquidation prices, and the orders, history and results;
+  - the automatic futures card;
+  - "Practise this setup" on bearish setups;
+  - the futures label on every futures screen.
+- Alerts: the practice and automatic alert kinds extended to futures fills, stops, targets and liquidations.
+- The broker's NFR-16 and NFR-17 metrics include futures orders, liquidations and automatic futures orders.
+
+| # | Criterion | Covers |
+|---|---|---|
+| 18.1 | A user opens, adds to and closes long and short positions on the futures account, at 1×–5× leverage, with market and limit orders and an attached stop and target. The confirmation shows the side, leverage, margin, value, liquidation price and fees. End to end | TRD-24, TRD-25 |
+| 18.2 | Futures fills follow the practice fill model for both sides: a short's limit sell fills on trades through its price, and its stop triggers on a trade at or above it. A replay gives the same fills (unit and property tests) | TRD-25 |
+| 18.3 | The margin and the liquidation price match ADR 029's formulas. A trade through the liquidation price closes the position at market, marked "Liquidated", with the loss capped at the margin. The ledger reconciles after every fill, fee and liquidation (property tests) | TRD-26 |
+| 18.4 | Automatic futures trading opens longs on bullish setups and shorts on bearish ones as its directions allow, at its leverage, with a stop and a target. Every decision is logged with its reason, "direction" and "liquidation" included. A replay gives the same digest | TRD-27 |
+| 18.5 | An entry is cancelled when its setup ends before it fills. The open-trade, daily order and daily loss limits hold for futures (unit and property tests) | TRD-27 |
+| 18.6 | The stop button switches automatic futures trading off and cancels its unfilled entries within 5 s. Open positions keep their stops and targets, and "Close all" closes them at market | TRD-27 |
+| 18.7 | Spot practice, automatic spot trading and its copy on the test network behave as before, and their tests pass unchanged. No futures trade is sent to the test network. The no-trading check still passes, and planted violations fail | TRD-28, TRD-05, TRD-14 |
+| 18.8 | Every futures screen carries the practice banner and the futures label. Results are labelled as simulated, and the simulation's limits are stated | TRD-26, TRD-06 |
+| 18.9 | Every futures order, fill, liquidation, reset, rule change and automatic decision is audited. Fills, stops, targets and liquidations raise alerts | TRD-26, TRD-27 |
+| 18.10 | axe finds no serious violations. The ticket, the leverage control and the confirmation work from the keyboard | NFR-10 |
+
 ## Phase 13 — Hardening and release
 
 **Scope**
 
-- Security review against ASVS Level 2, dependency and image audits. It covers the trading path (Phases 14, 15 and 16), the test-network keys and the broker's test-network adapter included.
+- Security review against ASVS Level 2, dependency and image audits. It covers the trading path (Phases 14–18), the test-network keys and the broker's test-network adapter included.
 - Load test, 72 h soak test, backup and restore drill.
 - Signed and notarized desktop builds with auto-update.
 - Deployment guide, runbooks, and final acceptance against the requirements.
@@ -404,6 +448,7 @@ The live parts of 17.1 and 17.2 need the test account's API key, as Phase 15's l
 | Automatic practice trading under a user's own rules and limits, logged, labelled and audited | 16.1–16.7 |
 | Orders on Binance's Spot Test Network with test funds, keys kept on the server, limits and a kill switch, no production exchange reachable | 15.1–15.10 |
 | Automatic trading on the test network, with each exit held by the test exchange, labelled and audited | 17.1–17.7, 17.9 |
+| Simulated futures, long and short with 1×–5× leverage, by hand or automatically, on practice balances only and labelled as simulated | 18.1–18.9 |
 | Web and desktop | 1.3, 1.8, 8.2, 13.5 |
 | Recovery from network interruptions | 2.4, 2.6, 8.4 |
 | Automated tests and deployment documentation | 1.2, 13.6 |

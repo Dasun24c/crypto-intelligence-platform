@@ -132,3 +132,13 @@ Refinements made while building it, within the decision above:
 ## Changed 2026-11-22: its buys may also go to the test network (approved, not built)
 
 [proposal 004](../proposals/004-automatic-test-network-trading.md), approved on 2026-11-22, lets a user whose automatic practice trading is on, on the Binance account, also switch it on for their test-network account (REQUIREMENTS revision 8, TRD-21–TRD-23). Each buy this trader places is then also placed there, as the same limit buy, and the test exchange holds its exit. Nothing here changes: the decider, its rules, limits, journal and replays stay as they are, and the test network decides nothing of its own. Phase 17 builds it, with ADR 028 for the test-network part.
+
+## Changed 2026-11-25: a futures strategy that can also go short (approved, not built)
+
+[Proposal 005](../proposals/005-simulated-futures-long-and-short.md), approved on 2026-11-25, adds automatic futures trading (REQUIREMENTS revision 9, TRD-27). It is a second strategy per user, on the futures practice account, with its own switch, rules and limits:
+- It opens longs on confirmed bullish setups and shorts on confirmed bearish ones, as its directions allow, at its leverage (1×–5×).
+- It has two new skip reasons, "direction" and "liquidation".
+- Its fixed amount is the margin.
+- Its stop control keeps open positions' stops and targets, and "Close all" closes them.
+
+The spot strategy described here, its rules and its test-network copy are unchanged. The decider stays pure, journalled and replayable. Phase 18 builds it, with ADR 029.

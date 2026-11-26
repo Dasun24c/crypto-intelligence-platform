@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: the `trading` schema (§10, practice trading). Amended 2026-11-22: the test network (§11) and its automatic trading (§12). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: the `trading` schema (§10, practice trading). Amended 2026-11-22: the test network (§11) and its automatic trading (§12). Amended 2026-11-25: simulated futures (§13, planned). |
 | Date | 2026-11-09 |
 | Database | PostgreSQL 18 + TimescaleDB 2.31 ([feasibility §7](02-feasibility.md#7-stack-versions-and-licences)) |
 
@@ -876,3 +876,19 @@ Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trad
 - `trading.testnet_orders` gains `source` (`manual` or `auto`), `role` (`entry`, `exit_stop`, `exit_target`, or `exit_market` when a refused exit was sold at market), `stop_price`, and for an automatic order its `setup_id`, `decision_id` and `order_list_id`; `exit_note` says why an automatic buy has no exit. `type` also allows `stop_loss` and `limit_maker`.
 - A new `trading.testnet_order_lists`: each automatic exit: its id (the list's client id, derived from the buy's), `entry_order_id` (unique: one exit per buy), the venue's `venue_order_list_id` and `list_status`, `quantity`, `stop_price`, `target_price`, `status`, `sold_by` (which half sold), `venue_error` and its times. Its two halves are rows of `testnet_orders`.
 - **Grants and policies**: `svc_api` updates `testnet_enabled` and still inserts only manual orders (its insert policy requires `source = 'manual'`). `svc_broker` inserts only automatic test-network orders, a buy only for a user whose switch is on (a row-level policy), inserts and updates order lists, updates the decisions' test-network columns and `exit_note`, and reads `analysis.setups` (`id`, `state`, `resolution`).
+
+## 13. `trading`: simulated futures (Phase 18)
+
+> **Planned** with [proposal 005](../proposals/005-simulated-futures-long-and-short.md), approved 2026-11-25. This is the logical schema; ADR 029 fixes the final shapes at the start of Phase 18, and records any change.
+
+- `trading.accounts` gains `kind` (`spot` or `futures`), and its key becomes `UNIQUE (user_id, venue, kind)`. A user's futures account is on Binance, in USDT. It is opened on first use with its own starting balance (10,000 USDT by default) and has its own resets.
+- A new `trading.positions` holds at most one open row per futures account and pair, with:
+  - `side` (`long` or `short`), `quantity` and `entry_price` (the average);
+  - `leverage` (1–5, fixed at opening), `margin` and `liquidation_price`;
+  - `status` (`open`, `closed`, `liquidated`), `realised` (after fees) and its times.
+- `trading.orders` gains `reduce_only` and `leverage` for futures orders. `side` keeps `buy` and `sell`: a long opens with a buy, and a short with a sell.
+- The `trading.ledger` reasons gain `margin` (held and released), `realised` and `liquidation`. Balances stay sums of ledger entries.
+- `trading.strategies` gains `account_kind`, with one strategy per user and kind. A futures strategy's rules also hold its `directions` (`long`, `short` or both) and its `leverage`.
+- `trading.auto_decisions` gains `direction` (`long` or `short`), and the skip reasons gain `direction` and `liquidation`.
+- The futures fees and the maintenance margin rate (0.5 % by default) join the `app.settings` key `practice`.
+- Grants and policies follow §10. The api writes only new or refused orders and starting balances. The broker writes positions, fills, the ledger and automatic decisions.

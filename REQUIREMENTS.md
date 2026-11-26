@@ -1,5 +1,7 @@
 # Project: AI-Powered Cryptocurrency Intelligence & Monitoring Platform
 
+> Revision 9 (2026-11-25) — adds simulated futures on the Binance practice account: long and short trades with 1×–5× leverage on isolated margin. A position whose losses reach its margin is liquidated and loses nothing more. Trades fill from Binance's live spot trades and order books, placed by hand or by automatic trading under the user's own rules, which may open shorts on bearish setups (section 11, "Simulated futures"). It also changes the main objective, sections 3.7, 6, 8 and 11, the data model, the final acceptance criteria and the glossary. Practice balances only: no futures on any test network or exchange, and real money stays out of the initial release. See [proposal 005](docs/proposals/005-simulated-futures-long-and-short.md).
+>
 > Revision 8 (2026-11-22) — adds automatic trading on Binance's Spot Test Network: a user whose automatic practice trading is on may also switch it on for their test-network account, which then gets the same limit buys, with each exit held by the test exchange (section 11, "Automatic trading on the test network"), plus changes to sections 3.1 and 11's orders, the data model and the final acceptance criteria. Test funds only; real money stays out of the initial release. See [proposal 004](docs/proposals/004-automatic-test-network-trading.md).
 >
 > Revision 7 (2026-11-22) — adds orders on Binance's Spot Test Network, paid for with test funds that are worth nothing (section 11, "Test-network orders"), plus changes to the main objective, sections 3.1 and 10, the data model and the final acceptance criteria. Keys are made and kept on the server, limits and a kill switch are checked before an order leaves, and no order can reach a production exchange. Real money stays out of the initial release. See [proposal 001](docs/proposals/001-trading.md) (decision T5) and [ADR 027](docs/adr/027-exchange-test-networks.md).
@@ -30,7 +32,7 @@ Develop a real-time cryptocurrency monitoring system with:
 - AI-powered market intelligence using Grok
 - Interactive 3D neural network visualization
 - Notifications and historical analytics
-- **Practice trading: buying and selling with simulated orders and no real money (see 11)**
+- **Practice trading: buying and selling with simulated orders and no real money, on spot and, on Binance, simulated futures with long and short trades (see 11)**
 - **Orders on Binance's test exchange (its Spot Test Network), paid for with test funds and no real money (see 11)**
 
 This must be a real working system, not a static dashboard or simulated demonstration.
@@ -214,7 +216,7 @@ Turn the trading checklist from the reference material into an automated, explai
 #### 3.7 Risk-management reference (informational only)
 
 - Calculate the hypothetical risk-to-reward for each setup from its entry zone, invalidation level and target.
-- Provide a position-size calculator that takes a user-entered account size and risk % (default range 0.5–1%) and shows the size implied by the distance to the invalidation level. The calculator never connects to an exchange account. It can fill in a practice order ticket (see 11), which the user reviews and submits.
+- Provide a position-size calculator that takes a user-entered account size and risk % (default range 0.5–1%) and shows the size implied by the distance to the invalidation level. The calculator never connects to an exchange account. It can fill in a practice order ticket (see 11), spot or futures, for bullish and bearish setups, which the user reviews and submits.
 - Show the disclaimer *"Educational analysis — not financial advice"* wherever setup levels appear.
 
 #### 3.8 Volatility, sessions and news awareness
@@ -278,7 +280,7 @@ Create:
 - Market Activity
 - Whale Tracker
 - Alert Center
-- **Practice Trading:** the practice account, order ticket, open orders, positions, balances, history, and profit and loss after fees, all labelled as simulated (see 11)
+- **Practice Trading:** the practice account, order ticket, open orders, positions, balances, history, and profit and loss after fees, for the spot and the futures practice accounts, all labelled as simulated (see 11)
 - Historical Analytics (now including setup outcome statistics and the replay view)
 - System Health (now including detector latency and the timeframe backfill status)
 
@@ -307,7 +309,7 @@ Configurable alerts (per instrument, timeframe, pattern and direction) for:
 - PAXG price difference between Binance and Coinbase passing a threshold.
 - Gold market opening or closing (PAXG, optional).
 - A trading pair halted or delisted on a venue.
-- **Practice order filled; practice stop or target reached (see 11).**
+- **Practice order filled; practice stop, target or liquidation reached (see 11).**
 
 Alerts must be de-duplicated, rate-limited and delivered through in-app, web and desktop notifications.
 
@@ -339,10 +341,11 @@ Let users practise buying and selling without real money. Practice orders are si
 - Default starting balances: 10,000 USDT on Binance and 10,000 USD on Coinbase. Admins can change the defaults.
 - Users can reset their own account to the starting balances. Resets are audited, and the history before a reset stays visible.
 - Each user reaches only their own practice account. Admins can't see other users' accounts either.
+- Each user also has a futures practice account on Binance, with its own balance (10,000 USDT by default, which admins can change), reset and history (revision 9).
 
 **Orders**
 
-- Spot only, on every monitored pair: buy with cash, sell what you hold. No margin, leverage, futures or short selling.
+- Spot on every monitored pair: buy with cash, sell what you hold. On the Binance pairs, simulated futures too (revision 9, below): open a long or a short with 1×–5× leverage on isolated margin, add to it, close it, and attach a stop and target. No borrowing on spot, no cross margin, no leverage above 5×, and no futures on any test network or exchange.
 - Market and limit orders, to buy or sell, and cancelling an open order.
 - An optional protective stop and target attached to a buy. When one fills, the other is cancelled.
 - A person places every manual order, after a confirmation step. Setups and the position-size calculator may fill in the order ticket ("Practise this setup"); the user reviews and submits it.
@@ -350,10 +353,10 @@ Let users practise buying and selling without real money. Practice orders are si
 
 **Automatic practice trading**
 
-- Each user may switch on automatic trading for their own practice account. It is off by default, and nobody, admins included, can switch it on for someone else.
-- It acts only on confirmed bullish setups that match the user's rules: the patterns, the pairs, a minimum checklist score and a minimum reward for the risk at target 1. The AI never decides an automatic order, and an indicator on its own never triggers one.
-- For each such setup it places a practice limit buy at the setup's entry, sized as the user's rules say: a fixed amount of the quote currency (10 by default), or the position-size calculator's size at their risk per trade; with a protective stop at the invalidation and a target at target 1. It cancels the buy if the setup expires or is invalidated before the buy fills.
-- Limits: the most open automatic trades (one per pair), the most automatic orders a day, and a daily loss limit that pauses it until the next UTC day. A stop control switches it off and cancels its open orders within 5 seconds.
+- Each user may switch on automatic trading for their own practice account, and for their futures practice account with a switch, rules and limits of its own (revision 9). Each is off by default, and nobody, admins included, can switch it on for someone else.
+- On the spot account it acts only on confirmed bullish setups that match the user's rules: the patterns, the pairs, a minimum checklist score and a minimum reward for the risk at target 1. On the futures account (revision 9) it opens a long on a confirmed bullish setup and a short on a confirmed bearish one, as the user's rules allow (long only, short only, or both). It uses the leverage they set (1×–5×) and the same rules. The AI never decides an automatic order, and an indicator on its own never triggers one.
+- For each such setup it places a practice limit buy at the setup's entry, sized as the user's rules say: a fixed amount of the quote currency (10 by default), or the position-size calculator's size at their risk per trade; with a protective stop at the invalidation and a target at target 1. It cancels the buy if the setup expires or is invalidated before the buy fills. On the futures account the order is a limit buy for a long or a limit sell for a short, cancelled in the same way. There, the fixed amount is the margin, so the trade's value is the amount times the leverage, and a trade whose stop lies beyond its liquidation price is skipped.
+- Limits: the most open automatic trades (one per pair), the most automatic orders a day, and a daily loss limit that pauses it until the next UTC day. A stop control switches it off and cancels its open orders within 5 seconds. On the futures account the stop control cancels the entries not yet filled and keeps the open positions' stops and targets, and a "Close all" control closes those positions at market (revision 9).
 - Every decision is logged with its reason, placed or skipped. Every automatic order is labelled "Automatic", audited with the setup and rules version that caused it, and alerted. Rule changes are audited. Switching it on offers the user notifications of each automatic buy, fill, stop or target sale and pause (revision 6).
 - Decisions are deterministic: replaying the same setups, market data and rules gives the same decisions and fills.
 - Its results are practice results like any other: labelled as simulated, never presented as expected performance.
@@ -374,6 +377,21 @@ Let users practise buying and selling without real money. Practice orders are si
 - Label every practice screen *"Practice trading: simulated orders, no real money"*, and every result as simulated. Never present practice results as expected performance.
 - State the simulation's limits: a practice order neither moves the market nor waits in a queue, and fills on thin books are less certain and flagged "thin book".
 - Audit every order placed, cancelled, refused or filled, and every reset.
+
+**Simulated futures (revision 9)**
+
+- **Positions.** On the Binance pairs, each user's futures practice account holds one position per pair, long or short, on isolated margin with 1×–5× leverage (1× by default). The leverage is fixed when a position opens.
+- **Orders.** A user can:
+  - open a position with a market or limit order, add to it, and close part or all of it with an order that only reduces it;
+  - attach a stop and a target that cancel each other (for a short, the stop above the entry and the target below);
+  - cancel a waiting order.
+
+  A person places every manual futures order after a confirmation step that shows the side, leverage, margin, the trade's value, the liquidation price and the estimated fees. "Practise this setup" fills in a short on a bearish setup, and a spot buy or a futures long on a bullish one.
+- **Margin and liquidation.** Margin is the trade's value divided by its leverage, taken from the free futures balance with the opening fee. Each position shows its liquidation price, from a maintenance margin of 0.5 % of its value by default, which admins can change. When a live trade prints at or through that price, the position closes at market and is marked "Liquidated". It loses its margin and no more.
+- **Fills.** Futures orders fill like spot practice orders, from Binance's live spot trades and order books, for both sides. They follow the spot pair's price step, quantity step and minimum order value, and are refused for the same reasons.
+- **Fees and funding.** Fees are Binance's base-tier USDⓈ-M futures maker and taker fees, configurable by an admin and stored with every fill. A liquidation pays the taker fee and nothing more. Funding payments are not simulated.
+- **Labels.** Every futures screen keeps the practice banner and adds *"Futures (simulated): leverage multiplies gains and losses"*. It states the simulation's limits: spot prices, no funding payments, and one maintenance margin rate.
+- **Never sent out.** Futures orders are never sent to any test network or exchange. The test network's automatic switch belongs to automatic spot trading only.
 
 **Test-network orders (revision 7)**
 
@@ -401,6 +419,7 @@ Let users practise buying and selling without real money. Practice orders are si
 
 - No order reaches a production exchange, and no money moves: no deposits, withdrawals or transfers.
 - Real-money trading stays out of the initial release (see 10), automatic or not.
+- No futures on any test network or exchange: simulated futures stay on practice balances (revision 9).
 
 ## Engineering requirements
 
@@ -435,12 +454,13 @@ Implement:
 - `instrument_profiles` (versioned SMC and indicator parameter sets)
 - `underlying_market_closures` (calendar, start, end, reason: weekend / daily break / holiday)
 - `cross_venue_spreads` (instrument, venue pair, USD-normalised price difference, time)
-- `practice_accounts` (user, venue, starting balance, resets)
-- `practice_orders` (account, instrument, side, type, quantity, limit and stop prices, status, idempotency key, source: manual, setup or automatic)
+- `practice_accounts` (user, venue, kind: spot or futures, starting balance, resets)
+- `practice_orders` (account, instrument, side, type, quantity, limit and stop prices, status, idempotency key, source: manual, setup or automatic; for futures, reduce only and the leverage)
+- `practice_positions` (futures account, instrument, side: long or short, quantity, entry price, leverage, margin, liquidation price, status: open, closed or liquidated) (revision 9)
 - `practice_fills` (order, price, quantity, fee, maker or taker, the market data the fill was based on)
-- `practice_ledger` (account, asset, amount, reason, reference)
-- `practice_strategies` (user, account, switched on, also on the test network, rules, limits, version)
-- `practice_auto_decisions` (strategy, setup, placed or skipped, reason, rules version, order, sent to the test network or why not, the gap between the two prices)
+- `practice_ledger` (account, asset, amount, reason, reference; for futures, the reasons margin, realised result and liquidation too)
+- `practice_strategies` (user, account, switched on, also on the test network, rules, limits, version; for futures, the directions and the leverage)
+- `practice_auto_decisions` (strategy, setup, direction, placed or skipped, reason, rules version, order, sent to the test network or why not, the gap between the two prices)
 - `testnet_keys` (user, key pair id, public key, sealed private key, sealed API key, status)
 - `testnet_orders` (user, pair, side, type, quantity, limit and stop prices, status, client order id, venue order id, executed quantity and value, source: manual or automatic, and for an automatic order its setup, decision and order list)
 - `testnet_fills` (order, venue trade id, price, quantity, commission, maker or taker)
@@ -494,6 +514,7 @@ The finished application must:
 - Generate configurable alerts.
 - **Let users practise buying and selling with simulated orders filled from live market data, clearly labelled as simulated, without any exchange connection.**
 - **Let users switch on automatic practice trading under their own rules and limits, on practice balances only, with every decision logged and every automatic order labelled and audited.**
+- **Let users practise futures on a simulated futures account: long and short trades with 1×–5× leverage on isolated margin, by hand or automatically under their own rules, on practice balances only and clearly labelled as simulated.**
 - **Let users send orders to Binance's Spot Test Network with test funds: keys made and kept on the server, limits and a kill switch checked before an order leaves, the platform's records equal to the venue's, and no way for an order to reach a production exchange.**
 - **Let users also switch on their automatic trading for their test-network account, with each trade's exit held by the test exchange, and every automatic test-network order labelled and audited.**
 - Work as both a web and desktop application.
@@ -524,4 +545,10 @@ Do not sacrifice actual functionality for visual appearance.
 | Underlying closed | A period when PAXG still trades but the gold market it tracks is closed |
 | Thin-book wick | A wick printed by very little traded volume on a thin order book |
 | Practice trading | Buying and selling with simulated orders, filled from live market data, with no real money |
+| Long | A trade that gains when the price rises |
+| Short | A trade that gains when the price falls: it sells first and buys back later |
+| Leverage | How many times larger a futures trade is than the margin put into it |
+| Isolated margin | Money set aside for one futures position; the most that position can lose |
+| Liquidation | Closing a futures position at market when its losses reach its margin |
+| Futures (simulated) | Practice futures trades on simulated balances, filled from live spot market data, with no real money |
 | Slippage | The difference between the price expected and the price filled, when an order walks the order book |

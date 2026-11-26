@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (§21). Amended 2026-11-22: exchange test networks (§22) and automatic trading on the test network (§23). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (§21). Amended 2026-11-22: exchange test networks (§22) and automatic trading on the test network (§23). Amended 2026-11-25: simulated futures (§24). |
 | Date | 2026-11-09 |
 | Related | [Requirements analysis](01-requirements-analysis.md) · [Data model](05-data-model.md) · [API contracts](06-api-contracts.md) · [SMC rulebook](07-smc-rulebook.md) · [Feasibility](02-feasibility.md) (verified versions and vendor facts) |
 
@@ -576,3 +576,22 @@ Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trad
 - **Limits.** The test network's limits apply to buys only; an exit counts as one open order, and no limit refuses one. The stop control and the kill switch cancel exits, and sell nothing.
 - **Cuts and restarts.** Order lists join the reconciliation. The exit's client id is derived from its entry's, so after any reconnect or restart a filled automatic buy without a live exit gets exactly one.
 - **Hosts and checks.** Unchanged: only the fixed test hosts. The no-trading check allows the order-list endpoint only in the test-network adapter, as it does the other order endpoints; the stand-in gains order lists for the tests.
+
+## 24. Simulated futures (Phase 18)
+
+Approved 2026-11-25 ([proposal 005](../proposals/005-simulated-futures-long-and-short.md), REQUIREMENTS revision 9). ADR 029 settles the details at the start of Phase 18.
+
+- **What it is.** Each user also has a futures practice account on Binance. On the Binance pairs they can open long or short positions with 1×–5× leverage on isolated margin, by hand or through automatic futures trading. Everything is simulated inside the platform, and no futures order reaches any test network or exchange.
+- **`packages/paper-engine`** gains a futures account kind with:
+  - positions: one per pair, long or short, with the leverage fixed at opening;
+  - orders that open, add to or reduce a position, and stops and targets for both sides;
+  - the margin and the liquidation price, and liquidation on a trade through that price, with the loss capped at the margin.
+
+  It stays pure. Fills depend only on the recorded trades, books and orders, so a replay reproduces them, checked with a digest.
+- **Prices.** Futures fill from the same inputs as spot practice: `md:trades:{instrumentId}` and `book:{id}` of the Binance pairs, so nothing new connects out. Funding is not simulated. The fees and the maintenance margin rate are admin settings, journalled like the spot fees.
+- **The auto-trader** keeps one strategy per user and account kind.
+  - A futures strategy also acts on confirmed bearish setups, as shorts, when its directions allow. While someone's futures strategy is on, the broker therefore journals confirmed bearish transitions too.
+  - It has two new skip reasons: "direction" and "liquidation".
+  - Its stop control cancels unfilled entries and keeps the open positions' stops and targets. "Close all" closes those positions through the engine.
+- **The test network is untouched.** The test-network desk takes only spot strategies' buys, and a futures decision is never handed to it. `pnpm check:no-trading` is unchanged.
+- **Data.** Practice accounts gain a kind. There is a new positions table, with order columns (reduce only, leverage), ledger reasons (margin, realised result, liquidation), strategy columns (kind, directions, leverage) and the decision's direction. Details are in the [data model](05-data-model.md).

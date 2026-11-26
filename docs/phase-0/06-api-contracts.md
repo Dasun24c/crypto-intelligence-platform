@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (Phase 14). Amended 2026-11-22: automatic trading on the test network (Phase 17, planned). |
+| Status | Approved 2026-11-10 (Phase 0 sign-off, recommended defaults). Amended 2026-11-13: practice trading (Phase 14). Amended 2026-11-22: automatic trading on the test network (Phase 17, planned). Amended 2026-11-25: simulated futures (Phase 18, planned). |
 | Date | 2026-11-09 |
 | Source of truth | zod schemas in `packages/contracts`. OpenAPI 3.1 is generated from them. |
 
@@ -287,6 +287,26 @@ All need `practice.own` (every role) and reach only the caller's own key, orders
 > - `POST /practice/automatic/stop` also switches the copy off and appends `stop_auto` to `testnet:commands`: the desk cancels the user's automatic test-network buys and exits. It answers `200` once both accounts' automatic orders are cancelled, or `202`.
 > - The open-order count (the limit, and `TestnetAccount.openOrders`) counts an exit once, however many of its halves are live.
 > - A new alert kind, `testnet_auto_order`, from `practice:events`: a buy placed or filled, an exit's stop, target or market sell filled, a buy with no exit, and a decision not sent (with its reason); once per order or decision and step, owner only. "Notify me of automatic trades" also makes its rule.
+
+### Simulated futures (Phase 18)
+
+> **Planned** with [proposal 005](../proposals/005-simulated-futures-long-and-short.md), approved 2026-11-25. ADR 029 fixes the final shapes, the refusal reasons and the audit actions at the start of Phase 18. All routes need `practice.own` and reach only the caller's own futures account and rules. Nothing here contacts a venue.
+
+| Method | Path | Role | Returns |
+|---|---|---|---|
+| GET | `/practice/futures/account` | V (own) | The futures balance, the margin in use, the free balance, the starting balance and the resets |
+| POST | `/practice/futures/account/reset` | V (own) | The futures account at its starting balance |
+| GET | `/practice/futures/positions` | V (own) | Open positions, each with its side, quantity, entry, leverage, margin, liquidation price and unrealised result; closed ones with their realised result and how they ended (closed or liquidated) |
+| POST | `/practice/futures/orders` | V (own) | `{clientOrderId, instrumentId, side: long or short, type, quantity or margin, leverage, limitPrice?, stop?, target?, setupId?}`, which opens or adds to a position → `201`, or `422 ORDER_REFUSED` with the reason |
+| POST | `/practice/futures/positions/{id}/close` | V (own) | `{clientOrderId, type, quantity?, limitPrice?}`, a reduce-only order for all or part of the position → `201` |
+| GET | `/practice/futures/orders?status&cursor`, `/practice/futures/fills?cursor` | V (own) | Pages of futures orders and fills |
+| POST | `/practice/futures/orders/{id}/cancel` | V (own) | The cancelled order |
+| GET, PUT | `/practice/automatic/futures` | V (own) | The futures strategy: the switch, the rules (with the directions and the leverage) and the version, as `/practice/automatic` |
+| POST | `/practice/automatic/futures/on`, `/off`, `/stop`, `/close-all` | V (own) | As the spot routes. `stop` cancels unfilled entries and keeps open positions' stops and targets; `close-all` closes the automatic positions at market |
+
+- `POST /practice/futures/orders` is idempotent on `clientOrderId`, like `POST /practice/orders`.
+- The `practice` channel carries futures orders, fills and positions. The practice alert kinds for fills, stops and targets cover futures too, and a liquidation raises an alert of its own.
+- `/admin/settings/practice` gains the futures fees and the maintenance margin rate.
 
 ### System and administration
 
