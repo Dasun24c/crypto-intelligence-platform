@@ -1,5 +1,6 @@
 import type {
   AlertConditionKind,
+  AutoDecision,
   FeedHealthEvent,
   Impact,
   Instrument,
@@ -7,9 +8,11 @@ import type {
   Pattern,
   SetupState,
   SmcAlertEvent,
+  TestnetOrder,
   Tf,
   ZoneType,
 } from '@cip/contracts';
+import { dec } from '@cip/domain';
 
 /** The instrument a source concerns, as alert messages name it. */
 export interface InstrumentRef {
@@ -18,6 +21,22 @@ export interface InstrumentRef {
   /** The display name, e.g. "BTC · Binance BTC/USDT". */
   name: string;
 }
+
+/**
+ * What happened to an automatic trade's copy on the test network (ADR 028): its buy was placed on the
+ * test exchange, filled, or not sent there; its exit sold by the stop, the target or at market; or it
+ * was left with no exit.
+ */
+export const TESTNET_AUTO_EVENTS = [
+  'placed',
+  'filled',
+  'exit_stop',
+  'exit_target',
+  'exit_market',
+  'no_exit',
+  'not_sent',
+] as const;
+export type TestnetAutoEvent = (typeof TESTNET_AUTO_EVENTS)[number];
 
 /** What a source event was decided from, for the `late` label (rulebook §8 `late_detection`). */
 interface Decided {
@@ -137,6 +156,35 @@ export type AlertSource =
       result: string;
       asset: string;
       processedAt: number;
+    }
+  /**
+   * The test network's copy of one of a user's automatic practice buys (ADR 028), on test funds: see
+   * TESTNET_AUTO_EVENTS. The instrument is the live Binance pair with the order's symbol. Only the
+   * order's owner's rules may match it.
+   */
+  | {
+      kind: 'testnet_auto';
+      userId: string;
+      instrument: InstrumentRef;
+      at: number;
+      event: TestnetAutoEvent;
+      /** The test-network order: the buy, or the exit's leg that sold. Null for `not_sent`. */
+      orderId: string | null;
+      /** The automatic practice decision it copies, and that decision's setup. */
+      decisionId: string | null;
+      setupId: string | null;
+      side: 'buy' | 'sell';
+      /**
+       * `placed`: what the buy is for, at its limit price. `not_sent`: the practice buy's size and
+       * limit price. Otherwise what was bought or sold, at its average price.
+       */
+      quantity: string | null;
+      price: string | null;
+      /** A buy or exit leg that ended after a part fill: the rest was cancelled. */
+      partial: boolean;
+      /** `not_sent`: a TESTNET_AUTO_REASONS reason. `no_exit`: a TESTNET_NO_EXIT_REASONS one. */
+      reason: string | null;
+      processedAt: number;
     };
 
 export type AlertSourceKind = AlertSource['kind'];
@@ -159,6 +207,7 @@ export const SOURCE_OF: Readonly<Record<AlertConditionKind, AlertSourceKind>> = 
   practice_exit: 'practice',
   practice_auto_order: 'practice',
   practice_auto_paused: 'practice_pause',
+  testnet_auto_order: 'testnet_auto',
 };
 
 /** Rulebook §8 `late_detection`: processed more than 120 s after the deciding candle closed. */
@@ -176,9 +225,95 @@ export function isLate(source: AlertSource): boolean {
     case 'feed':
     case 'practice':
     case 'practice_pause':
+    case 'testnet_auto':
       return source.processedAt - source.at > LATE_AFTER_MS;
     default:
       // Tickers, the spread and the clock are evaluated as they happen.
       return false;
   }
+}
+
+/** A test-network order that ended before it filled in whole: it may have filled in part. */
+const ENDED_EARLY = new Set<TestnetOrder['status']>(['cancelled', 'expired']);
+
+/**
+ * The sources one automatic test-network order gives, as it stands (ADR 028). Its buy: `placed` once
+ * the test exchange has it (open, or filled in part or whole); `filled` once it filled, or ended
+ * after a part fill; `no_exit` when it bought something but has no exit. An exit's leg: `exit_stop`,
+ * `exit_target` or `exit_market` once it sold (or ended after a part sale). Manual orders give
+ * none. The live alerts and the dry run read orders through this one function, and each rule's
+ * dedupe key keeps every outcome to one alert however often the order is read.
+ */
+export function testnetAutoSources(
+  userId: string,
+  order: TestnetOrder,
+  instrument: InstrumentRef,
+  processedAt: number,
+): AlertSource[] {
+  if (order.source !== 'auto') return [];
+  const traded = dec(order.executedQuantity).gt(0);
+  const ended = order.status === 'filled' || (traded && ENDED_EARLY.has(order.status));
+  const base = {
+    kind: 'testnet_auto' as const,
+    userId,
+    instrument,
+    orderId: order.id,
+    decisionId: order.decisionId,
+    setupId: order.setupId,
+    side: order.side,
+    processedAt,
+  };
+  const done = {
+    at: order.updatedAt,
+    quantity: order.executedQuantity,
+    price: order.averagePrice,
+    partial: order.status !== 'filled',
+    reason: null,
+  };
+  if (order.role !== 'entry') return ended ? [{ ...base, ...done, event: order.role }] : [];
+  const sources: AlertSource[] = [];
+  if (traded || order.status === 'open' || order.status === 'partially_filled')
+    sources.push({
+      ...base,
+      at: order.sentAt ?? order.updatedAt,
+      event: 'placed',
+      quantity: order.quantity,
+      price: order.limitPrice,
+      partial: false,
+      reason: null,
+    });
+  if (ended) sources.push({ ...base, ...done, event: 'filled' });
+  if (order.noExit)
+    sources.push({ ...base, ...done, event: 'no_exit', partial: false, reason: order.noExit });
+  return sources;
+}
+
+/**
+ * An automatic practice buy whose copy was not sent to the test network (ADR 028), with the reason;
+ * null for any other decision. `at` is when that was decided.
+ */
+export function testnetNotSentSource(
+  userId: string,
+  decision: Pick<AutoDecision, 'id' | 'setupId' | 'order' | 'testnet'>,
+  instrument: InstrumentRef,
+  at: number,
+  processedAt: number,
+): AlertSource | null {
+  if (decision.testnet?.state !== 'not_sent') return null;
+  return {
+    kind: 'testnet_auto',
+    userId,
+    instrument,
+    at,
+    event: 'not_sent',
+    orderId: null,
+    decisionId: decision.id,
+    setupId: decision.setupId,
+    side: 'buy',
+    quantity: decision.order?.quantity ?? null,
+    price: decision.order?.limitPrice ?? null,
+    partial: false,
+    reason: decision.testnet.reason,
+    processedAt,
+  };
 }

@@ -46,8 +46,34 @@ export const ExecutionReportSchema = z.object({
   m: z.boolean().optional().default(false),
   Z: Num,
   Y: Num.optional(),
+  /** The order list it belongs to, or -1 (ADR 028). */
+  g: z.number().optional().default(-1),
+  /** A stop leg's trigger price. */
+  P: Num.optional(),
+  /** Why it expired: OCO_TRIGGER when the other half of its list started working. */
+  eR: z.string().optional(),
 });
 export type ExecutionReport = z.infer<typeof ExecutionReportSchema>;
+
+/** An order list changed (ADR 028): sent besides the execution reports of its orders. */
+export const ListStatusSchema = z.object({
+  e: z.literal('listStatus'),
+  E: z.number(),
+  s: z.string(),
+  /** The venue's order list id. */
+  g: z.number(),
+  c: z.string(),
+  /** List status type: RESPONSE, EXEC_STARTED, UPDATED or ALL_DONE. */
+  l: z.string(),
+  /** List order status: EXECUTING, ALL_DONE or REJECT. */
+  L: z.string(),
+  r: z.string().optional(),
+  /** The list's client id: the platform's id for the exit. */
+  C: z.string(),
+  T: z.number(),
+  O: z.array(z.object({ s: z.string(), i: z.number(), c: z.string() })).default([]),
+});
+export type ListStatus = z.infer<typeof ListStatusSchema>;
 
 export const AccountPositionSchema = z.object({
   e: z.literal('outboundAccountPosition'),
@@ -82,6 +108,8 @@ export class WsApiError extends Error {
 export interface UserStreamHandlers {
   report(r: ExecutionReport): void;
   balances(p: AccountPosition): void;
+  /** An order list changed. */
+  list?(l: ListStatus): void;
   /** The connection ended (cut, closed by the venue, or the stream terminated). */
   closed(reason: string): void;
 }
@@ -228,6 +256,9 @@ export class UserStream {
       } else if (type === 'outboundAccountPosition') {
         const p = AccountPositionSchema.safeParse(event);
         if (p.success) this.handlers.balances(p.data);
+      } else if (type === 'listStatus') {
+        const l = ListStatusSchema.safeParse(event);
+        if (l.success) this.handlers.list?.(l.data);
       } else if (type === 'eventStreamTerminated') {
         this.close();
         this.handlers.closed('the user-data stream ended');

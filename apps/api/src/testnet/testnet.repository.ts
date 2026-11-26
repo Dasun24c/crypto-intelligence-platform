@@ -28,10 +28,12 @@ import {
   LIVE_TESTNET_ORDER_STATUSES,
   TESTNET_KEY_PUBLIC_COLUMNS,
   type TestnetKeyPublicRow,
+  type TestnetOrderListRow,
   type TestnetOrderRow,
   testnetAccountFromRow,
   testnetDayLoss,
   testnetFillFromRow,
+  testnetOpenOrderCount,
   testnetOrderFromRow,
 } from '@cip/db';
 import { decodeCursor, encodeCursor } from '../market/market.repository.js';
@@ -60,8 +62,9 @@ const parseJson = (text: string | null): unknown => {
 
 /**
  * The test network as the api reads it (ADR 027): the user's own key (never its sealed halves: the
- * api's database role cannot read them), orders, fills and balances from the database, and what the
- * broker last saw of the venue from Valkey. The api never contacts the test network itself.
+ * api's database role cannot read them), orders (with each automatic buy's exit, ADR 028), fills and
+ * balances from the database, and what the broker last saw of the venue from Valkey. The api never
+ * contacts the test network itself.
  */
 @Injectable()
 export class TestnetRepository {
@@ -171,25 +174,60 @@ export class TestnetRepository {
   async orderOrThrow(userId: string, id: string): Promise<TestnetOrder> {
     const row = await this.order(userId, id);
     if (!row) throw new ProblemError('NOT_FOUND', 'No such test-network order.');
-    return testnetOrderFromRow(row);
+    return this.toOrder(row);
   }
 
+  /** An order as the api returns it: an automatic buy with its exit, once it has one (ADR 028). */
+  async toOrder(row: TestnetOrderRow): Promise<TestnetOrder> {
+    const [order] = await this.withExits([row]);
+    return order!;
+  }
+
+  /** Orders as the api returns them, each automatic buy with its exit's order list. */
+  async withExits(rows: readonly TestnetOrderRow[]): Promise<TestnetOrder[]> {
+    const buys = rows.filter((r) => r.source === 'auto' && r.role === 'entry').map((r) => r.id);
+    const lists = buys.length
+      ? await this.db
+          .selectFrom('trading.testnet_order_lists')
+          .selectAll()
+          .where('entry_order_id', 'in', buys)
+          .execute()
+      : [];
+    const exitOf = new Map<string, TestnetOrderListRow>(lists.map((l) => [l.entry_order_id, l]));
+    return rows.map((r) => testnetOrderFromRow(r, exitOf.get(r.id) ?? null));
+  }
+
+  /**
+   * The user's order with that idempotency key, among the orders they placed themselves: an
+   * automatic order is never the answer to a request (ADR 028).
+   */
   orderByClientId(userId: string, clientOrderId: string): Promise<TestnetOrderRow | undefined> {
     return this.db
       .selectFrom('trading.testnet_orders')
       .selectAll()
       .where('user_id', '=', userId)
       .where('client_order_id', '=', clientOrderId)
+      .where('source', '=', 'manual')
       .executeTakeFirst();
   }
 
-  async openCount(userId: string): Promise<number> {
-    const row = await this.db
+  /** Open orders as the limits count them: an automatic buy's exit is one order, not two (ADR 028). */
+  openCount(userId: string): Promise<number> {
+    return testnetOpenOrderCount(this.db, userId);
+  }
+
+  /**
+   * Every order that may still change on the venue, an exit's two legs included (a key is not
+   * replaced or removed under them); with `source`, only the manual or the automatic ones.
+   */
+  async liveCount(userId: string, source?: 'manual' | 'auto'): Promise<number> {
+    let q = this.db
       .selectFrom('trading.testnet_orders')
       .select((eb) => eb.fn.countAll<string>().as('n'))
       .where('user_id', '=', userId)
-      .where('status', 'in', [...LIVE_TESTNET_ORDER_STATUSES])
-      .executeTakeFirstOrThrow();
+      .where('status', 'in', [...LIVE_TESTNET_ORDER_STATUSES]);
+    if (source) q = q.where('source', '=', source);
+    const row = await q.executeTakeFirstOrThrow();
     return Number(row.n);
   }
 
@@ -213,7 +251,7 @@ export class TestnetRepository {
     const page = rows.slice(0, q.limit);
     const last = page.at(-1);
     return {
-      items: page.map(testnetOrderFromRow),
+      items: await this.withExits(page),
       nextCursor: rows.length > q.limit && last ? encodeCursor(last.created_at, last.id) : null,
     };
   }

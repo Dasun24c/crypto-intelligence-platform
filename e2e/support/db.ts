@@ -44,3 +44,39 @@ export function sqlLiteral(value: number | string): string {
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s)) return `'${s}'`;
   throw new Error(`not a safe SQL literal: ${s}`);
 }
+
+/** A decimal or a fixed word for SQL text (`'0.001'`, `'htf_order_block'`), never free text. */
+export function sqlWord(value: string): string {
+  if (/^[A-Za-z0-9_.:-]{1,64}$/.test(value)) return `'${value}'`;
+  throw new Error(`not a safe SQL word: ${value}`);
+}
+
+/**
+ * Runs SQL statements that write, in one transaction, in the running stack's database. Only for the
+ * test network's local stand-in (Phase 17's spec on the replay stack, which has no Binance market
+ * data for the practice trader): the spec stores the decision the practice trader would have made
+ * for the test analyst, and the platform does the rest. Never used on the live stack.
+ */
+export function dbExec(statements: readonly string[]): void {
+  execFileSync(
+    'docker',
+    [
+      'compose',
+      'exec',
+      '-T',
+      'db',
+      'psql',
+      '-U',
+      'cip_owner',
+      '-d',
+      'cip',
+      '-q',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-1',
+      '-c',
+      statements.join(';\n'),
+    ],
+    { cwd: ROOT, encoding: 'utf8', timeout: 120_000 },
+  );
+}

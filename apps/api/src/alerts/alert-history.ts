@@ -1,7 +1,13 @@
 import type { Kysely } from 'kysely';
-import { type AlertSource, type InstrumentRef, SOURCE_OF } from '@cip/alerts';
+import {
+  type AlertSource,
+  type InstrumentRef,
+  SOURCE_OF,
+  testnetAutoSources,
+  testnetNotSentSource,
+} from '@cip/alerts';
 import type { AlertRule, LevelType } from '@cip/contracts';
-import { averagePrice, type Database } from '@cip/db';
+import { averagePrice, type Database, testnetOrderFromRow } from '@cip/db';
 import { dec, displayName, TF_MS, type Timeframe } from '@cip/domain';
 
 const MIN = 60_000;
@@ -21,7 +27,7 @@ export async function historySources(
 ): Promise<{ sources: AlertSource[]; note: string | null }> {
   const instruments = await db
     .selectFrom('market.instruments')
-    .select(['id', 'venue_id', 'base_asset', 'quote_asset', 'asset_class'])
+    .select(['id', 'venue_id', 'venue_symbol', 'base_asset', 'quote_asset', 'asset_class'])
     .execute();
   const refs = new Map<string, InstrumentRef>(
     instruments
@@ -516,6 +522,83 @@ export async function historySources(
       return {
         sources,
         note: 'Practice orders as they stand now, each at the time of its last change.',
+      };
+    }
+    case 'testnet_auto': {
+      // The rule owner's automatic test-network orders (ADR 028), as each stands now, at its last
+      // change, read as the live alerts read them; and the automatic buys not sent there. Its pairs
+      // are Binance's, named by symbol.
+      const bySymbol = new Map(
+        instruments
+          .filter((i) => i.venue_id === 'binance' && refs.has(i.id))
+          .map((i) => [i.venue_symbol, refs.get(i.id)!]),
+      );
+      if (bySymbol.size) {
+        const rows = await db
+          .selectFrom('trading.testnet_orders')
+          .selectAll()
+          .where('user_id', '=', rule.ownerId)
+          .where('source', '=', 'auto')
+          .where('symbol', 'in', [...bySymbol.keys()])
+          .where('updated_at', '>=', new Date(from))
+          .where('updated_at', '<=', new Date(to))
+          .orderBy('updated_at')
+          .execute();
+        for (const r of rows)
+          sources.push(
+            ...testnetAutoSources(
+              rule.ownerId,
+              testnetOrderFromRow(r),
+              bySymbol.get(r.symbol)!,
+              t(r.updated_at),
+            ).filter((s) => inWindow(s.at)),
+          );
+      }
+      const notSent = await db
+        .selectFrom('trading.auto_decisions as d')
+        .leftJoin('trading.orders as o', 'o.id', 'd.order_id')
+        .select([
+          'd.id',
+          'd.setup_id',
+          'd.instrument_id',
+          'd.testnet_reason',
+          'd.testnet_decided_at',
+          'o.quantity',
+          'o.limit_price',
+        ])
+        .where('d.user_id', '=', rule.ownerId)
+        .where('d.testnet_state', '=', 'not_sent')
+        .where('d.instrument_id', 'in', ids)
+        .where('d.testnet_decided_at', '>=', new Date(from))
+        .where('d.testnet_decided_at', '<=', new Date(to))
+        .execute();
+      for (const d of notSent) {
+        const at = t(d.testnet_decided_at!);
+        const source = testnetNotSentSource(
+          rule.ownerId,
+          {
+            id: d.id,
+            setupId: d.setup_id,
+            order:
+              d.quantity !== null && d.limit_price !== null
+                ? {
+                    quantity: dec(d.quantity).toString(),
+                    limitPrice: dec(d.limit_price).toString(),
+                    stop: null,
+                    target: null,
+                  }
+                : null,
+            testnet: { state: 'not_sent', reason: d.testnet_reason, orderId: null, priceGapPct: null },
+          },
+          refs.get(d.instrument_id)!,
+          at,
+          at,
+        );
+        if (source) sources.push(source);
+      }
+      return {
+        sources,
+        note: 'Test-network orders as they stand now, each at the time of its last change.',
       };
     }
   }

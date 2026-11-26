@@ -1,4 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
 import { Copy, ExternalLink } from 'lucide-react';
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import {
@@ -36,10 +37,19 @@ import {
   Th,
 } from '@cip/ui';
 import { ApiError } from '../api/client.js';
+import { type AutoTestnetResult, AutoTestnetSwitch } from '../components/auto-testnet-switch.js';
 import { PracticeTabs } from '../components/practice-tabs.js';
 import { TestnetBanner } from '../components/testnet-banner.js';
 import { formatDecimal } from '../lib/decimal.js';
 import { formatInstant } from '../lib/format.js';
+import {
+  isExitLeg,
+  testnetExitText,
+  testnetOrderKind,
+  testnetOrderName,
+  testnetOrderPrice,
+} from '../lib/testnet.js';
+import { PRACTICE_KEYS, useAutoStrategy } from '../live/practice.js';
 import {
   TESTNET_KEYS,
   useApplyTestnetOrder,
@@ -95,7 +105,9 @@ const multipleOf = (v: string, step: string) => dec(step).eq(0) || dec(v).mod(st
  * Practice Trading → Binance test network (Phase 15, REQUIREMENTS §11 revision 7): real orders on
  * Binance's Spot Test Network, paid for with test funds. The server makes the user's key pair and
  * keeps its private half; the broker sends the orders and keeps the platform's view equal to the
- * venue's. Every screen carries the test-network banner, never the practice one.
+ * venue's. Every screen carries the test-network banner, never the practice one. Since Phase 17
+ * (revision 8, ADR 028) the user can have their automatic practice buys copied here: the switch is
+ * near the top, and automatic orders, their exits' legs and each buy's exit are labelled as such.
  */
 export function TestNetworkPage() {
   const user = useCurrentUser();
@@ -133,6 +145,7 @@ export function TestNetworkPage() {
       <p className="sr-only" role="status" aria-live="polite">
         {announcement}
       </p>
+      <AutomaticCard overview={overview.data} onAnnounce={setAnnouncement} />
       {overview.isPending ? (
         <Spinner label="Loading your test-network account" />
       ) : overview.isError ? (
@@ -169,6 +182,68 @@ export function TestNetworkPage() {
         </>
       )}
     </div>
+  );
+}
+
+// ── automatic trading on the test network ─────────────────────────────────────────────────────────
+
+/**
+ * The switch that copies the user's automatic practice buys here (Phase 17, ADR 028), the same one as
+ * in the automatic trading card. Whether it can be on depends on the key: once the key's verdict or
+ * the venue's state changes, the strategy is read again.
+ */
+function AutomaticCard({
+  overview,
+  onAnnounce,
+}: {
+  overview: TestnetOverview | undefined;
+  onAnnounce: (s: string) => void;
+}) {
+  const strategy = useAutoStrategy();
+  const queryClient = useQueryClient();
+  const [result, setResult] = useState<AutoTestnetResult | null>(null);
+  const keyState = overview ? `${overview.key?.status ?? 'none'}:${overview.venue.state}` : null;
+  const seen = useRef<string | null>(null);
+  useEffect(() => {
+    if (keyState === null) return;
+    if (seen.current !== null && seen.current !== keyState)
+      void queryClient.invalidateQueries({ queryKey: PRACTICE_KEYS.automatic, exact: true });
+    seen.current = keyState;
+  }, [keyState, queryClient]);
+  const on = strategy.data?.testnet.enabled;
+
+  return (
+    <Card aria-labelledby="tn-auto-title" className="border-testnet/40" data-auto-testnet={on ? 'on' : 'off'}>
+      <CardHeader>
+        <CardTitle id="tn-auto-title">Automatic trading on the test network</CardTitle>
+        {!strategy.data ? null : on ? <StatusBadge tone="ok" label="On" /> : <Badge>Off</Badge>}
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p className="text-fg-muted">
+          When it is on, each buy your automatic practice trading places is also placed here, with test funds,
+          and once it fills the test exchange holds its stop and target. Your automatic practice
+          trading&apos;s rules decide what is bought; they are on the{' '}
+          <Link to="/practice" className="text-testnet underline">
+            Practice balances tab
+          </Link>
+          .
+        </p>
+        {strategy.isPending ? (
+          <Spinner label="Loading your automatic trading" />
+        ) : strategy.isError ? (
+          <Alert tone="crit" title="Your automatic trading could not be loaded">
+            {strategy.error.message}
+          </Alert>
+        ) : (
+          <AutoTestnetSwitch strategy={strategy.data} onAnnounce={onAnnounce} onResult={setResult} />
+        )}
+        {result ? (
+          <Alert tone={result.tone} title={result.title}>
+            {result.body}
+          </Alert>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -935,8 +1010,45 @@ function BalancesCard({ account, limits }: { account: TestnetAccount | null; lim
 
 // ── orders ────────────────────────────────────────────────────────────────────────────────────────
 
-function priceOf(o: TestnetOrder): string {
-  return o.type === 'limit' ? amount(o.limitPrice) : 'Market';
+/**
+ * An order's type, or an exit leg's part ("Exit: stop"); "Automatic" on the copies of automatic
+ * practice buys and their exits (ADR 028), with a link to the setup they came from.
+ */
+function OrderKind({ o }: { o: TestnetOrder }) {
+  return (
+    <>
+      {testnetOrderKind(o)}
+      {o.source === 'auto' ? (
+        <>
+          {' '}
+          <Badge tone="info">Automatic</Badge>
+          {o.setupId ? (
+            <Link
+              to="/setups/$setupId"
+              params={{ setupId: o.setupId }}
+              className="block text-xs text-testnet underline"
+            >
+              Its setup
+            </Link>
+          ) : null}
+        </>
+      ) : null}
+    </>
+  );
+}
+
+/** An automatic buy's exit, or why it has none (ADR 028). */
+function ExitLine({ o }: { o: TestnetOrder }) {
+  const text = testnetExitText(o);
+  if (!text) return null;
+  return (
+    <span
+      className={o.noExit ? 'block text-xs font-medium text-warn' : 'block text-xs text-fg-muted'}
+      data-exit={o.noExit ? 'none' : (o.exit?.status ?? '')}
+    >
+      {text}
+    </span>
+  );
 }
 
 function OpenOrdersCard({
@@ -1006,6 +1118,7 @@ function OpenOrdersCard({
                 <Th>Placed</Th>
                 <Th>Pair</Th>
                 <Th>Side</Th>
+                <Th>Type</Th>
                 <Th className="text-right">Quantity</Th>
                 <Th className="text-right">Price</Th>
                 <Th className="text-right">Filled</Th>
@@ -1019,12 +1132,21 @@ function OpenOrdersCard({
               {orders.map((o) => {
                 const checked = checks[o.id]?.check ?? o.check;
                 return (
-                  <tr key={o.id} data-order-id={o.id} data-status={o.status}>
+                  <tr
+                    key={o.id}
+                    data-order-id={o.id}
+                    data-status={o.status}
+                    data-source={o.source}
+                    data-role={o.role}
+                  >
                     <Td>{formatInstant(o.createdAt, timeZone)}</Td>
                     <Td>{o.symbol}</Td>
                     <Td>{o.side === 'buy' ? 'Buy' : 'Sell'}</Td>
+                    <Td>
+                      <OrderKind o={o} />
+                    </Td>
                     <Td className="text-right font-mono">{formatDecimal(o.quantity)}</Td>
-                    <Td className="text-right font-mono">{priceOf(o)}</Td>
+                    <Td className="text-right font-mono">{testnetOrderPrice(o)}</Td>
                     <Td className="text-right font-mono">{formatDecimal(o.executedQuantity)}</Td>
                     <Td>
                       <StatusBadge tone={STATUS_TONE[o.status]} label={TESTNET_STATUS_LABEL[o.status]} />
@@ -1041,6 +1163,7 @@ function OpenOrdersCard({
                             : (checked.note ?? 'Updated from the test network')}
                         </span>
                       ) : null}
+                      <ExitLine o={o} />
                     </Td>
                     <Td className="space-x-1 whitespace-nowrap">
                       <Button
@@ -1049,21 +1172,29 @@ function OpenOrdersCard({
                         variant="secondary"
                         busy={busy === `check:${o.id}`}
                         onClick={() => void check(o)}
-                        aria-label={`Check ${o.symbol} ${o.side} order with the test network`}
+                        aria-label={`Check ${testnetOrderName(o)} with the test network`}
                       >
                         Check
                       </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="danger"
-                        busy={busy === `cancel:${o.id}`}
-                        disabled={o.cancelRequested && o.status !== 'open' && o.status !== 'partially_filled'}
-                        onClick={() => void cancel(o)}
-                        aria-label={`Cancel ${o.symbol} ${o.side} order`}
-                      >
-                        Cancel
-                      </Button>
+                      {isExitLeg(o) ? (
+                        <span className="text-xs text-fg-muted">
+                          Cancelled only by Stop automatic trading
+                        </span>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="danger"
+                          busy={busy === `cancel:${o.id}`}
+                          disabled={
+                            o.cancelRequested && o.status !== 'open' && o.status !== 'partially_filled'
+                          }
+                          onClick={() => void cancel(o)}
+                          aria-label={`Cancel ${testnetOrderName(o)}`}
+                        >
+                          Cancel
+                        </Button>
+                      )}
                     </Td>
                   </tr>
                 );
@@ -1071,6 +1202,13 @@ function OpenOrdersCard({
             </tbody>
           </Table>
         )}
+        {orders.some(isExitLeg) ? (
+          <p className="mt-3 text-xs text-fg-muted">
+            An automatic buy&apos;s exit is one order of two halves on the test exchange: when one sells, the
+            other is cancelled. Only stopping automatic trading, on the Practice balances tab, or an
+            admin&apos;s kill switch cancels an exit; what was bought then stays in your test balance.
+          </p>
+        ) : null}
       </CardContent>
     </Card>
   );
@@ -1110,13 +1248,21 @@ function HistoryCard() {
             </thead>
             <tbody>
               {orders.map((o) => (
-                <tr key={o.id} data-order-id={o.id} data-status={o.status}>
+                <tr
+                  key={o.id}
+                  data-order-id={o.id}
+                  data-status={o.status}
+                  data-source={o.source}
+                  data-role={o.role}
+                >
                   <Td>{formatInstant(o.createdAt, timeZone)}</Td>
                   <Td>{o.symbol}</Td>
                   <Td>{o.side === 'buy' ? 'Buy' : 'Sell'}</Td>
-                  <Td>{o.type === 'market' ? 'Market' : 'Limit'}</Td>
+                  <Td>
+                    <OrderKind o={o} />
+                  </Td>
                   <Td className="text-right font-mono">{formatDecimal(o.quantity)}</Td>
-                  <Td className="text-right font-mono">{priceOf(o)}</Td>
+                  <Td className="text-right font-mono">{testnetOrderPrice(o)}</Td>
                   <Td className="text-right font-mono">{formatDecimal(o.executedQuantity)}</Td>
                   <Td className="text-right font-mono">{amount(o.averagePrice)}</Td>
                   <Td>
@@ -1128,6 +1274,7 @@ function HistoryCard() {
                     ) : o.venueError && !LIVE.has(o.status) ? (
                       <span className="block text-xs text-fg-muted">{o.venueError}</span>
                     ) : null}
+                    <ExitLine o={o} />
                   </Td>
                 </tr>
               ))}

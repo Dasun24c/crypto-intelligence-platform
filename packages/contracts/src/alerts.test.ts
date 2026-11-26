@@ -15,8 +15,8 @@ import { CHANNEL_PATTERN, channels, CONFIG_CHANNELS, isDurableChannel } from './
 const ID = '019a7000-0000-7000-8000-000000000001';
 
 describe('alert contracts (Phase 8)', () => {
-  it('has sixteen condition kinds, each with its own fields (twelve from Phase 8, two for practice trading, two for automatic practice trading)', () => {
-    expect(ALERT_CONDITION_KINDS).toHaveLength(16);
+  it('has seventeen condition kinds, each with its own fields (twelve from Phase 8, two for practice trading, two for automatic practice trading, one for automatic test-network trading)', () => {
+    expect(ALERT_CONDITION_KINDS).toHaveLength(17);
     const valid = [
       { kind: 'price_cross', price: '100000', direction: 'above' },
       { kind: 'price_change_pct', windowMin: 60, pct: 2 },
@@ -46,6 +46,7 @@ describe('alert contracts (Phase 8)', () => {
       { kind: 'practice_exit', on: ['stop', 'target'] },
       { kind: 'practice_auto_order' },
       { kind: 'practice_auto_paused' },
+      { kind: 'testnet_auto_order' },
     ];
     expect(valid.map((c) => AlertConditionSchema.safeParse(c).success)).toEqual(valid.map(() => true));
     expect(AlertConditionSchema.safeParse({ kind: 'practice_exit', on: [] }).success).toBe(false);

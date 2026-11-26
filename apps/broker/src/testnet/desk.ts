@@ -1,14 +1,17 @@
 import type { KeyObject } from 'node:crypto';
 import type { Histogram, Meter } from '@opentelemetry/api';
 import type { Redis } from 'ioredis';
-import type { Kysely } from 'kysely';
+import type { Kysely, Updateable } from 'kysely';
 import {
+  type AutoDecision,
   DEFAULT_TESTNET_LIMITS,
   PRACTICE_EVENTS_STREAM,
   TESTNET_PAIRS_KEY,
   TESTNET_STATUS_KEY,
+  type TestnetAutoReason,
   type TestnetLimits,
   TestnetLimitsSchema,
+  type TestnetNoExitReason,
   type TestnetPair,
   type TestnetRefusalReason,
   type TestnetUserConnection,
@@ -20,7 +23,12 @@ import {
 import { TESTNET_COMMANDS_STREAM } from '@cip/contracts/testnet-commands';
 import {
   type Database,
+  exitQuantity,
+  floorToStep,
+  type NewTestnetOrder,
   type TestnetKeyRow,
+  type TestnetOrderListRow,
+  type TestnetOrderListsTable,
   type TestnetOrderRow,
   type TestnetPairRules,
   testnetAccountFromRow,
@@ -31,13 +39,19 @@ import {
   testnetOrderFromRow,
   testnetOrderValue,
   testnetRuleRefusal,
+  type TradingAutoDecisionRow,
 } from '@cip/db';
 import { dec } from '@cip/domain';
 import type { Logger } from '@cip/observability';
+import { AUTO_LIVE_WINDOW_MS } from '@cip/paper-engine';
 import { LeaseLost } from '../store.js';
+import { autoChecks, autoEntryId, exitIds, exitStateOf } from './auto.js';
 import {
   type Account,
   BinanceRest,
+  levelPassed,
+  type OcoRequest,
+  type OrderList,
   type OrderRequest,
   pairRules,
   type QueriedOrder,
@@ -48,6 +62,7 @@ import {
 import {
   type AccountPosition,
   type ExecutionReport,
+  type ListStatus,
   MarketStream,
   UserStream,
   WsApiError,
@@ -56,7 +71,7 @@ import { BudgetExceeded, DEFAULT_LIMITS, RateBudget } from './budget.js';
 import { isStandIn, type TestnetEndpoints } from './hosts.js';
 import { openUserKeys, type UserKeys } from './keys.js';
 import { advance, type OrderState, sameAsVenue, type VenueReport } from './orders.js';
-import { type DeskAudit, type NewTestnetFill, TestnetStore } from './store.js';
+import { type DeskAudit, type NewTestnetFill, type PendingDecision, TestnetStore } from './store.js';
 
 /** The app.settings key of the limits (TRD-16). */
 export const TESTNET_SETTINGS_KEY = 'testnet';
@@ -65,6 +80,12 @@ export const TESTNET_SETTINGS_KEY = 'testnet';
 const BOOK_FRESH_MS = 15_000;
 /** How long an unanswered order may be missing at the venue before it counts as never placed. */
 const NOT_PLACED_GRACE_MS = 3_000;
+/**
+ * How long after an unanswered automatic order (or exit) was sent before it may be sent again with
+ * the same id once the venue said it never had it: past the request's 10 s receive window, so the
+ * first request can no longer arrive (ADR 028).
+ */
+const RESEND_AFTER_MS = 15_000;
 const STATUS_EVERY_MS = 5_000;
 const KILL_POLL_MS = 1_000;
 const RECONCILE_EVERY_MS = 60_000;
@@ -149,6 +170,10 @@ export class TestnetDesk {
   private lastError: string | null = null;
   private readonly ackLatency: Histogram | undefined;
   private readonly reconcileLatency: Histogram | undefined;
+  private readonly autoLatency: Histogram | undefined;
+  private readonly exitLatency: Histogram | undefined;
+  /** When each pending decision's setup was confirmed (NFR-18), until its buy is sent. */
+  private setupAts = new Map<string, number>();
 
   constructor(private readonly o: DeskOptions) {
     this.now = o.now ?? Date.now;
@@ -166,6 +191,14 @@ export class TestnetDesk {
     });
     this.reconcileLatency = o.meter?.createHistogram('cip_testnet_reconcile_ms', {
       description: 'A user connection back after a cut, to their orders reconciled (criterion 15.2)',
+      unit: 'ms',
+    });
+    this.autoLatency = o.meter?.createHistogram('cip_testnet_auto_latency_ms', {
+      description: 'A setup confirmed on an:events, to its automatic test-network buy sent (NFR-18)',
+      unit: 'ms',
+    });
+    this.exitLatency = o.meter?.createHistogram('cip_testnet_exit_latency_ms', {
+      description: 'The fill that ended an automatic buy reaching the desk, to its exit sent (NFR-18)',
       unit: 'ms',
     });
   }
@@ -413,6 +446,7 @@ export class TestnetDesk {
       const stream = new UserStream(this.o.endpoints.wsApi, s.keys, () => this.rest.timestamp(), {
         report: (r) => void this.enqueue(s.userId, () => this.onReport(s, r)),
         balances: (p) => void this.enqueue(s.userId, () => this.onBalances(s, p)),
+        list: (l) => void this.enqueue(s.userId, () => this.onList(s, l)),
         closed: (reason) => this.onClosed(s, stream, reason),
       });
       await stream.open();
@@ -571,6 +605,8 @@ export class TestnetDesk {
       }
       case 'kill':
         return this.pollControls();
+      case 'stop_auto':
+        return this.enqueue(user, () => this.stopAuto(user));
       default:
         return Promise.resolve();
     }
@@ -838,6 +874,7 @@ export class TestnetDesk {
       const s = this.sessions.get(after.user_id);
       if (s) await this.sendCancel(s, after);
     }
+    if (next && after.source === 'auto') await this.afterAutoChange(after);
     return after;
   }
 
@@ -918,9 +955,15 @@ export class TestnetDesk {
 
   // ----- cancelling -----
 
-  private async cancel(orderId: string): Promise<void> {
+  private async cancel(orderId: string, cause: CancelCause = 'cancel'): Promise<void> {
     const row = await this.store.order(orderId);
     if (!row || this.epoch === null) return;
+    // Either half of an automatic exit: the whole exit goes, as the venue cancels both (ADR 028).
+    if (row.order_list_id) {
+      // Never asked for by a person (the api refuses it): treated as the stop button.
+      await this.cancelExit(row.order_list_id, 'stopped');
+      return;
+    }
     const now = new Date(this.now());
     if (row.status === 'new') {
       // Never sent: nothing to ask the venue.
@@ -941,7 +984,7 @@ export class TestnetDesk {
       // Remembered, so it goes out once the order is known to be open if it cannot go now.
       const r = await this.store.apply(this.epoch, {
         order: { id: row.id, patch: { cancel_requested_at: now } },
-        audit: [audit(row.id, 'testnet_order.cancel_pending', { status: row.status })],
+        audit: [audit(row.id, 'testnet_order.cancel_pending', { status: row.status, cause })],
         now,
       });
       current = r.order ?? row;
@@ -949,14 +992,10 @@ export class TestnetDesk {
     }
     const s = this.sessions.get(row.user_id);
     if (s && (current.status === 'open' || current.status === 'partially_filled'))
-      await this.sendCancel(s, current);
+      await this.sendCancel(s, current, cause);
   }
 
-  private async sendCancel(
-    s: Session,
-    row: TestnetOrderRow,
-    cause: 'cancel' | 'kill_switch' = 'cancel',
-  ): Promise<void> {
+  private async sendCancel(s: Session, row: TestnetOrderRow, cause: CancelCause = 'cancel'): Promise<void> {
     const epoch = this.epoch!;
     await this.store.apply(epoch, {
       audit: [
@@ -1072,6 +1111,8 @@ export class TestnetDesk {
    */
   private async reconcile(s: Session, afterConnect: boolean): Promise<void> {
     if (s.closed || this.epoch === null) return;
+    // ADR 028: automatic buys whose setup has ended go first.
+    await this.endedSetups(s.userId);
     const resetIds: string[] = [];
     for (const row of await this.store.liveOrders(s.userId)) {
       const lost = await this.reconcileOrder(s, row);
@@ -1108,6 +1149,11 @@ export class TestnetDesk {
         'reading test-network balances failed',
       );
     }
+    // ADR 028: exits follow their halves; a buy that bought something and has no exit gets one; the
+    // decisions waiting for this user are taken up.
+    for (const list of await this.store.liveLists(s.userId)) await this.syncList(list.id);
+    for (const entry of await this.store.entriesWithoutExit(s.userId)) await this.placeExit(entry.id, null);
+    void this.takeUpPending(s.userId);
     s.reconciledAt = this.now();
     if (afterConnect && s.since !== null)
       this.reconcileLatency?.record(Math.max(0, s.reconciledAt - s.since));
@@ -1263,6 +1309,8 @@ export class TestnetDesk {
   private reconcileAll(): void {
     for (const s of this.sessions.values())
       if (s.state === 'connected') void this.enqueue(s.userId, () => this.reconcile(s, false));
+    // Decisions of users who are not connected are told once they are too late.
+    void this.takeUpPending().catch((err: unknown) => this.fail('taking up automatic buys failed', err));
   }
 
   // ----- the kill switch (criterion 15.5) -----
@@ -1290,7 +1338,15 @@ export class TestnetDesk {
       [...users].map((userId) =>
         this.enqueue(userId, async () => {
           const s = this.sessions.get(userId);
+          // ADR 028: automatic trades get no exit now or later; each exit goes as one list.
+          for (const row of await this.store.liveAutoEntries(userId))
+            await this.markNoExit(row, 'kill_switch');
+          for (const list of await this.store.liveLists(userId)) {
+            await this.cancelExit(list.id, 'kill_switch');
+            cancelled++;
+          }
           for (const row of await this.store.liveOrders(userId, true)) {
+            if (row.order_list_id) continue;
             if (row.status === 'new') await this.refuse(row, 'kill_switch', null);
             else if (s && (row.status === 'open' || row.status === 'partially_filled')) {
               await this.sendCancel(s, row, 'kill_switch');
@@ -1318,6 +1374,827 @@ export class TestnetDesk {
       .catch((err: unknown) => this.fail('auditing the kill switch failed', err));
   }
 
+  // ----- automatic orders (ADR 028) -----
+
+  /**
+   * The broker stored decisions whose buy is to be copied here, marked `pending` in its practice
+   * transaction: take them up now. `setupAt` is when their setup was confirmed (NFR-18).
+   */
+  autoPending(decisionIds: readonly string[], setupAt: number | null): void {
+    if (!this.active) return;
+    if (setupAt !== null) for (const id of decisionIds) this.setupAts.set(id, setupAt);
+    void this.takeUpPending().catch((err: unknown) => this.fail('taking up automatic buys failed', err));
+  }
+
+  /** A setup ended: its automatic buys that have not filled are cancelled (a part-filled one keeps what it bought). */
+  setupResolved(setupId: string): void {
+    if (!this.active) return;
+    void (async () => {
+      for (const row of await this.store.liveAutoEntries())
+        if (row.setup_id === setupId)
+          void this.enqueue(row.user_id, () => this.cancel(row.id, 'setup_ended'));
+    })().catch((err: unknown) => this.fail('cancelling the buys of an ended setup failed', err));
+  }
+
+  /**
+   * Takes pending decisions up, in each user's queue. A user whose connection is still coming back
+   * keeps theirs until it has (its reconciliation takes them up), unless they are already too late.
+   */
+  private async takeUpPending(userId?: string): Promise<void> {
+    if (!this.active) return;
+    for (const p of await this.store.pendingDecisions(userId)) {
+      const s = this.sessions.get(p.decision.user_id);
+      const fresh = this.now() - p.decision.decided_at.getTime() <= AUTO_LIVE_WINDOW_MS;
+      if (s && s.state !== 'connected' && fresh) continue;
+      void this.enqueue(p.decision.user_id, () => this.takeUp(p));
+    }
+  }
+
+  /** One pending decision: its checks, then its buy stored and sent, or the reason it was not. */
+  private async takeUp(p: PendingDecision): Promise<void> {
+    const epoch = this.epoch;
+    if (epoch === null) return;
+    const d = await this.store.decision(p.decision.id);
+    if (!d || d.testnet_state !== 'pending') return;
+    const userId = d.user_id;
+    if (!p.price) {
+      await this.notSent(d, 'no_price', null);
+      return;
+    }
+    const s = this.sessions.get(userId);
+    const pair = this.pairs.get(p.symbol) ?? null;
+    const [states, switchedOn, account] = await Promise.all([
+      this.store.setupStates([d.setup_id]),
+      this.store.testnetOn(userId),
+      this.store.account(userId),
+    ]);
+    this.limits = await this.readLimits();
+    const checks = autoChecks({
+      now: this.now(),
+      decidedAt: d.decided_at.getTime(),
+      setupEnded: states.get(d.setup_id) === 'resolved',
+      switchedOn,
+      connected: !!s && s.keyStatus === 'verified' && s.state === 'connected',
+      pair,
+      testnetAsk: this.bestOpposite(p.symbol, 'buy'),
+      livePrice: d.testnet_live_price ?? '0',
+      killSwitch: this.killed,
+      practice: { quantity: p.quantity, price: p.price },
+      limits: this.limits,
+      openOrders: await this.store.openCount(userId),
+      dayLoss: await this.dayLoss(userId),
+      freeQuote: account?.balances.find((b) => b.asset === (pair?.quote ?? 'USDT'))?.free ?? '0',
+      takerFee: account?.commission?.taker ?? '0.001',
+    });
+    let reason: TestnetAutoReason | null = checks.reason;
+    if (!reason) {
+      try {
+        await this.budget.acquire({ weight: WEIGHT.order, account: userId, order: true });
+      } catch (err) {
+        if (!(err instanceof BudgetExceeded)) throw err;
+        reason = 'rate_limited';
+      }
+    }
+    if (reason || !s || !pair || !checks.price || !checks.quantity) {
+      await this.notSent(d, reason ?? 'not_connected', checks.gapPct);
+      return;
+    }
+    const id = autoEntryId(d.id);
+    const request: OrderRequest = {
+      symbol: p.symbol,
+      side: 'BUY',
+      type: 'LIMIT',
+      quantity: checks.quantity,
+      price: checks.price,
+      timeInForce: 'GTC',
+      newClientOrderId: id,
+      newOrderRespType: 'FULL',
+    };
+    const sentAt = this.now();
+    let stored: Awaited<ReturnType<TestnetStore['apply']>>;
+    try {
+      stored = await this.store.apply(epoch, {
+        insert: [
+          {
+            id,
+            user_id: userId,
+            key_id: s.keyId,
+            client_order_id: id,
+            symbol: p.symbol,
+            side: 'buy',
+            type: 'limit',
+            quantity: checks.quantity,
+            limit_price: checks.price,
+            value_estimate: checks.value,
+            status: 'new',
+            source: 'auto',
+            setup_id: d.setup_id,
+            decision_id: d.id,
+            role: 'entry',
+          },
+        ],
+        decision: {
+          id: d.id,
+          patch: {
+            testnet_state: 'sent',
+            testnet_reason: null,
+            testnet_order_id: id,
+            price_gap_pct: checks.gapPct,
+            testnet_decided_at: new Date(sentAt),
+          },
+        },
+        order: { id, patch: { status: 'sending', sent_at: new Date(sentAt) } },
+        audit: [
+          audit(id, 'testnet_order.requested', {
+            source: 'auto',
+            decisionId: d.id,
+            setupId: d.setup_id,
+            symbol: p.symbol,
+            side: 'buy',
+            type: 'limit',
+            quantity: checks.quantity,
+            limitPrice: checks.price,
+            valueEstimate: checks.value,
+            livePrice: d.testnet_live_price,
+            priceGapPct: checks.gapPct,
+          }),
+          audit(id, 'testnet_order.sent', { request: { method: 'POST', path: '/api/v3/order', ...request } }),
+          stateAudit(id, 'new', 'sending', 'placing', '0'),
+        ],
+        now: new Date(sentAt),
+      });
+    } catch (err) {
+      if (err instanceof LeaseLost) throw err;
+      // The database refused the buy: its policy wants the switch on, and it went off just now.
+      const again = await this.store.decision(d.id);
+      if (again?.testnet_state === 'pending')
+        await this.notSent(
+          again,
+          (await this.store.testnetOn(userId)) ? 'not_connected' : 'switched_off',
+          checks.gapPct,
+        );
+      return;
+    }
+    const row = stored.order ?? stored.inserted[0]!;
+    await this.publishOrder(row);
+    await this.publishDecision(d.id);
+    const setupAt = this.setupAts.get(d.id);
+    this.setupAts.delete(d.id);
+    if (setupAt !== undefined) this.autoLatency?.record(Math.max(0, this.now() - setupAt));
+    await this.send(s, row, request, sentAt, true);
+  }
+
+  private async notSent(
+    d: TradingAutoDecisionRow,
+    reason: TestnetAutoReason,
+    gapPct: string | null,
+  ): Promise<void> {
+    const at = this.now();
+    await this.store.apply(this.epoch!, {
+      decision: {
+        id: d.id,
+        patch: {
+          testnet_state: 'not_sent',
+          testnet_reason: reason,
+          price_gap_pct: gapPct,
+          testnet_decided_at: new Date(at),
+        },
+      },
+      audit: [
+        audit(
+          d.id,
+          'testnet_auto.not_sent',
+          {
+            reason,
+            userId: d.user_id,
+            setupId: d.setup_id,
+            priceGapPct: gapPct,
+            livePrice: d.testnet_live_price,
+          },
+          'auto_decision',
+        ),
+      ],
+      now: new Date(at),
+    });
+    this.setupAts.delete(d.id);
+    await this.publishDecision(d.id);
+  }
+
+  /** A decision as the automatic trading card shows it, with its test-network part. */
+  private async publishDecision(id: string): Promise<void> {
+    const d = await this.store.decision(id);
+    if (!d) return;
+    const order = d.order_id ? await this.store.practiceOrder(d.order_id) : null;
+    const norm = (v: string | null) => (v === null ? null : dec(v).toString());
+    const decision: AutoDecision = {
+      id: d.id,
+      setupId: d.setup_id,
+      instrumentId: d.instrument_id,
+      pattern: d.pattern as AutoDecision['pattern'],
+      outcome: d.outcome,
+      reason: d.reason,
+      orderId: d.order_id,
+      order: order
+        ? {
+            quantity: dec(order.quantity).toString(),
+            limitPrice: dec(order.limitPrice).toString(),
+            stop: norm(order.stop),
+            target: norm(order.target),
+          }
+        : null,
+      strategyVersion: d.strategy_version,
+      decidedAt: d.decided_at.getTime(),
+      testnet: d.testnet_state
+        ? {
+            state: d.testnet_state,
+            reason: d.testnet_reason,
+            orderId: d.testnet_order_id,
+            priceGapPct: norm(d.price_gap_pct),
+          }
+        : null,
+    };
+    await this.publish(d.user_id, 'practice.automatic', { event: 'decision', decision });
+  }
+
+  /** A user's live automatic buys whose setup has ended are cancelled. */
+  private async endedSetups(userId: string): Promise<void> {
+    const live = (await this.store.liveAutoEntries(userId)).filter((r) => r.setup_id !== null);
+    if (!live.length) return;
+    const states = await this.store.setupStates([...new Set(live.map((r) => r.setup_id!))]);
+    for (const row of live)
+      if (states.get(row.setup_id!) === 'resolved' && !row.cancel_requested_at)
+        await this.cancel(row.id, 'setup_ended');
+  }
+
+  /** What follows a change of an automatic order: its exit, its list's state, or a buy sent again. */
+  private async afterAutoChange(after: TestnetOrderRow): Promise<void> {
+    if (after.order_list_id) {
+      await this.syncList(after.order_list_id);
+      return;
+    }
+    const ended = ['filled', 'cancelled', 'expired'].includes(after.status);
+    if (after.role === 'entry' && ended && dec(after.executed_quantity).gt(0)) {
+      const at = this.now();
+      void this.enqueue(after.user_id, () => this.placeExit(after.id, at));
+      return;
+    }
+    if (after.role === 'entry' && after.status === 'not_placed') {
+      void this.enqueue(after.user_id, () => this.resendEntry(after.id));
+      return;
+    }
+    if (after.role === 'exit_market' && ['rejected', 'refused', 'not_placed'].includes(after.status)) {
+      const entry = (await this.store.ordersOfDecision(after.decision_id!)).find((o) => o.role === 'entry');
+      if (entry) await this.noExit(entry, 'refused', after.venue_error ?? undefined);
+    }
+  }
+
+  /**
+   * An automatic buy the venue never had (sent, no answer, not there afterwards) is sent once more
+   * with the same id, if its setup is still on, once its first request can no longer arrive.
+   */
+  private async resendEntry(orderId: string): Promise<void> {
+    const row = await this.store.order(orderId);
+    const epoch = this.epoch;
+    if (!row || epoch === null || row.status !== 'not_placed' || row.source !== 'auto' || row.exit_note)
+      return;
+    const wait = (row.sent_at?.getTime() ?? 0) + RESEND_AFTER_MS - this.now();
+    if (wait > 0) {
+      const t = setTimeout(() => void this.enqueue(row.user_id, () => this.resendEntry(orderId)), wait);
+      t.unref?.();
+      return;
+    }
+    const s = this.sessions.get(row.user_id);
+    const states = await this.store.setupStates([row.setup_id!]);
+    if (!s || s.state !== 'connected' || this.killed || states.get(row.setup_id!) === 'resolved') return;
+    const request: OrderRequest = {
+      symbol: row.symbol,
+      side: 'BUY',
+      type: 'LIMIT',
+      quantity: dec(row.quantity).toString(),
+      price: dec(row.limit_price!).toString(),
+      timeInForce: 'GTC',
+      newClientOrderId: row.id,
+      newOrderRespType: 'FULL',
+    };
+    try {
+      await this.budget.acquire({ weight: WEIGHT.order, account: row.user_id, order: true });
+    } catch (err) {
+      if (!(err instanceof BudgetExceeded)) throw err;
+      return;
+    }
+    const sentAt = this.now();
+    const r = await this.store.apply(epoch, {
+      order: { id: row.id, patch: { status: 'sending', sent_at: new Date(sentAt), venue_error: null } },
+      audit: [
+        audit(row.id, 'testnet_order.sent', {
+          request: { method: 'POST', path: '/api/v3/order', ...request },
+          again: 'the venue never had it',
+        }),
+        stateAudit(row.id, 'not_placed', 'sending', 'placing', '0'),
+      ],
+      now: new Date(sentAt),
+    });
+    if (r.order) await this.publishOrder(r.order);
+    await this.send(s, r.order ?? row, request, sentAt, true);
+  }
+
+  /**
+   * An automatic buy that ended with something bought gets its exit: an order list the venue holds,
+   * a stop at the setup's invalidation and a target at target 1, for what was bought less the fee.
+   * Ids are derived from the buy, so there is never a second exit.
+   */
+  private async placeExit(entryId: string, reportedAt: number | null): Promise<void> {
+    const epoch = this.epoch;
+    if (epoch === null) return;
+    const entry = await this.store.order(entryId);
+    if (!entry || entry.source !== 'auto' || entry.role !== 'entry' || !entry.decision_id) return;
+    if (!['filled', 'cancelled', 'expired'].includes(entry.status) || dec(entry.executed_quantity).lte(0))
+      return;
+    if (entry.exit_note) return;
+    const existing = (await this.store.listOf(entry.id)) ?? null;
+    if (existing && existing.status !== 'not_placed') return;
+    if ((await this.store.ordersOfDecision(entry.decision_id)).some((o) => o.role === 'exit_market')) return;
+    if (existing) {
+      const wait = (existing.sent_at?.getTime() ?? 0) + RESEND_AFTER_MS - this.now();
+      if (wait > 0) {
+        const t = setTimeout(
+          () => void this.enqueue(entry.user_id, () => this.placeExit(entry.id, null)),
+          wait,
+        );
+        t.unref?.();
+        return;
+      }
+    }
+    const s = this.sessions.get(entry.user_id);
+    // Not connected: its reconciliation places it after the reconnect.
+    if (!s || s.state !== 'connected') return;
+    if (this.killed) {
+      await this.noExit(entry, 'kill_switch');
+      return;
+    }
+    const pair = this.pairs.get(entry.symbol);
+    const decision = await this.store.decision(entry.decision_id);
+    const levels = decision?.order_id ? await this.store.practiceOrder(decision.order_id) : null;
+    if (!pair || !levels?.stop || !levels.target) {
+      await this.noExit(entry, 'refused', 'The exit’s stop and target are not known.');
+      return;
+    }
+    let quantity: string;
+    let stop: string;
+    let target: string;
+    if (existing) {
+      quantity = dec(existing.quantity).toString();
+      stop = dec(existing.stop_price).toString();
+      target = dec(existing.target_price).toString();
+    } else {
+      stop = floorToStep(levels.stop, pair.tickSize);
+      target = floorToStep(levels.target, pair.tickSize);
+      const fills = await this.store.fillsOf(entry.id);
+      const baseFee = fills
+        .filter((x) => x.commission_asset === pair.base)
+        .reduce((t, x) => t.plus(x.commission), dec(0));
+      const q = exitQuantity(entry.executed_quantity, baseFee.toString(), stop, pair);
+      if (!q) {
+        await this.noExit(entry, 'too_small');
+        return;
+      }
+      quantity = q;
+    }
+    try {
+      await this.budget.acquire({ weight: WEIGHT.orderList, account: entry.user_id, order: true });
+    } catch (err) {
+      if (!(err instanceof BudgetExceeded)) throw err;
+      const t = setTimeout(
+        () => void this.enqueue(entry.user_id, () => this.placeExit(entry.id, null)),
+        1_000,
+      );
+      t.unref?.();
+      return;
+    }
+    const ids = exitIds(entry.id);
+    const request: OcoRequest = {
+      symbol: entry.symbol,
+      side: 'SELL',
+      quantity,
+      listClientOrderId: ids.list,
+      aboveType: 'LIMIT_MAKER',
+      aboveClientOrderId: ids.target,
+      abovePrice: target,
+      belowType: 'STOP_LOSS',
+      belowClientOrderId: ids.stop,
+      belowStopPrice: stop,
+      newOrderRespType: 'RESULT',
+    };
+    const sentAt = this.now();
+    const sending = { status: 'sending' as const, sent_at: new Date(sentAt) };
+    const leg = (id: string, role: 'exit_stop' | 'exit_target'): NewTestnetOrder => ({
+      id,
+      user_id: entry.user_id,
+      key_id: s.keyId,
+      client_order_id: id,
+      symbol: entry.symbol,
+      side: 'sell',
+      type: role === 'exit_stop' ? 'stop_loss' : 'limit_maker',
+      quantity,
+      limit_price: role === 'exit_target' ? target : null,
+      stop_price: role === 'exit_stop' ? stop : null,
+      status: 'new',
+      source: 'auto',
+      setup_id: entry.setup_id,
+      decision_id: entry.decision_id,
+      role,
+      order_list_id: ids.list,
+    });
+    const from = existing ? 'not_placed' : 'new';
+    const res = await this.store.apply(epoch, {
+      ...(existing
+        ? { list: { id: existing.id, patch: { ...sending, venue_error: null } } }
+        : {
+            list: {
+              insert: {
+                id: ids.list,
+                user_id: entry.user_id,
+                key_id: s.keyId,
+                entry_order_id: entry.id,
+                symbol: entry.symbol,
+                quantity,
+                stop_price: stop,
+                target_price: target,
+                ...sending,
+              },
+            },
+            insert: [leg(ids.stop, 'exit_stop'), leg(ids.target, 'exit_target')],
+          }),
+      orders: [
+        { id: ids.stop, patch: { ...sending, venue_error: null } },
+        { id: ids.target, patch: { ...sending, venue_error: null } },
+      ],
+      audit: [
+        audit(
+          ids.list,
+          'testnet_order_list.sent',
+          {
+            entryOrderId: entry.id,
+            request: { method: 'POST', path: '/api/v3/orderList/oco', ...request },
+            ...(existing ? { again: 'the venue never had it' } : {}),
+          },
+          'testnet_order_list',
+        ),
+        stateAudit(ids.stop, from, 'sending', 'placing', '0'),
+        stateAudit(ids.target, from, 'sending', 'placing', '0'),
+      ],
+      now: new Date(sentAt),
+    });
+    if (reportedAt !== null) this.exitLatency?.record(Math.max(0, this.now() - reportedAt));
+    for (const o of res.changed) await this.publishOrder(o);
+    await this.publishOrder(entry);
+    await this.sendExit(s, entry, res.list!, request, true);
+  }
+
+  /** Sends an exit once; refused because a level has passed, it becomes a market sell. */
+  private async sendExit(
+    s: Session,
+    entry: TestnetOrderRow,
+    list: TestnetOrderListRow,
+    request: OcoRequest,
+    prepaid: boolean,
+  ): Promise<void> {
+    const epoch = this.epoch!;
+    try {
+      const r = await this.rest.placeOrderList(s.keys, s.userId, request, { prepaid });
+      await this.store.apply(epoch, {
+        audit: [
+          audit(
+            list.id,
+            'testnet_order_list.response',
+            {
+              httpStatus: 200,
+              orderListId: r.orderListId,
+              listStatusType: r.listStatusType,
+              listOrderStatus: r.listOrderStatus,
+            },
+            'testnet_order_list',
+          ),
+        ],
+        now: new Date(this.now()),
+      });
+      await this.applyList(list.id, r, 'response');
+    } catch (err) {
+      const e =
+        err instanceof VenueError
+          ? err
+          : new VenueError('unknown', null, null, err instanceof Error ? err.message : String(err));
+      const answered = audit(
+        list.id,
+        'testnet_order_list.response',
+        { httpStatus: e.httpStatus, error: { kind: e.kind, code: e.code, message: e.venueMessage } },
+        'testnet_order_list',
+      );
+      if (e.kind === 'clock' && prepaid) {
+        await this.store.apply(epoch, { audit: [answered], now: new Date(this.now()) });
+        await this.rest.syncTime().catch(() => undefined);
+        await this.sendExit(s, entry, list, request, false);
+        return;
+      }
+      const legs = await this.store.legsOf(list.id);
+      const to = e.notProcessed ? ('rejected' as const) : ('unknown' as const);
+      const r = await this.store.apply(epoch, {
+        list: { id: list.id, patch: { status: to, venue_error: e.text } },
+        orders: legs.map((l) => ({ id: l.id, patch: { status: to, venue_error: e.text } })),
+        audit: [answered, ...legs.map((l) => stateAudit(l.id, l.status, to, 'response', '0'))],
+        now: new Date(this.now()),
+      });
+      for (const o of r.changed) await this.publishOrder(o);
+      if (to === 'unknown') {
+        // No answer: the venue may have it. Never sent again blindly; its halves are asked about by id.
+        for (const l of legs) this.later(s.userId, l.id, 1_000);
+        return;
+      }
+      if (levelPassed(e)) await this.placeMarketExit(s, entry, request.quantity, e.text);
+      else await this.noExit(entry, 'refused', e.text);
+    }
+  }
+
+  /** An exit the venue refused because a level had passed: the same quantity, sold at market. */
+  private async placeMarketExit(
+    s: Session,
+    entry: TestnetOrderRow,
+    quantity: string,
+    why: string,
+  ): Promise<void> {
+    const epoch = this.epoch!;
+    const id = exitIds(entry.id).market;
+    if (await this.store.order(id)) return;
+    try {
+      await this.budget.acquire({ weight: WEIGHT.order, account: entry.user_id, order: true });
+    } catch (err) {
+      if (!(err instanceof BudgetExceeded)) throw err;
+      await this.noExit(entry, 'refused', 'The test network’s request limits were reached.');
+      return;
+    }
+    const request: OrderRequest = {
+      symbol: entry.symbol,
+      side: 'SELL',
+      type: 'MARKET',
+      quantity,
+      newClientOrderId: id,
+      newOrderRespType: 'FULL',
+    };
+    const sentAt = this.now();
+    const res = await this.store.apply(epoch, {
+      insert: [
+        {
+          id,
+          user_id: entry.user_id,
+          key_id: s.keyId,
+          client_order_id: id,
+          symbol: entry.symbol,
+          side: 'sell',
+          type: 'market',
+          quantity,
+          limit_price: null,
+          status: 'new',
+          source: 'auto',
+          setup_id: entry.setup_id,
+          decision_id: entry.decision_id,
+          role: 'exit_market',
+        },
+      ],
+      order: { id, patch: { status: 'sending', sent_at: new Date(sentAt) } },
+      audit: [
+        audit(id, 'testnet_order.requested', {
+          source: 'auto',
+          role: 'exit_market',
+          entryOrderId: entry.id,
+          why,
+        }),
+        audit(id, 'testnet_order.sent', { request: { method: 'POST', path: '/api/v3/order', ...request } }),
+        stateAudit(id, 'new', 'sending', 'placing', '0'),
+      ],
+      now: new Date(sentAt),
+    });
+    const row = res.order ?? res.inserted[0]!;
+    await this.publishOrder(row);
+    await this.publishOrder(entry);
+    await this.send(s, row, request, sentAt, true);
+  }
+
+  /** Records why an automatic buy has no exit (and that it will not get one), and tells the user. */
+  private async noExit(entry: TestnetOrderRow, reason: TestnetNoExitReason, detail?: string): Promise<void> {
+    const r = await this.store.apply(this.epoch!, {
+      order: { id: entry.id, patch: { exit_note: reason } },
+      audit: [audit(entry.id, 'testnet_order.no_exit', { reason, ...(detail ? { detail } : {}) })],
+      now: new Date(this.now()),
+    });
+    if (r.order) await this.publishOrder(r.order);
+  }
+
+  /** A live automatic buy will get no exit (the stop button, the kill switch), even if it fills. */
+  private async markNoExit(entry: TestnetOrderRow, reason: TestnetNoExitReason): Promise<void> {
+    if (!entry.exit_note) await this.noExit(entry, reason);
+  }
+
+  /** Applies the venue's answer for an order list: its halves first, then the list's own state. */
+  private async applyList(
+    listId: string,
+    r: OrderList,
+    cause: 'response' | 'reconcile' | 'stream',
+  ): Promise<void> {
+    const legs = await this.store.legsOf(listId);
+    for (const report of r.orderReports ?? []) {
+      // A cancel's answer names the half by `origClientOrderId`; the venue's order id also identifies it.
+      const leg =
+        legs.find((l) => l.id === (report.origClientOrderId ?? report.clientOrderId)) ??
+        legs.find((l) => l.venue_order_id !== null && l.venue_order_id === String(report.orderId));
+      if (!leg) continue;
+      await this.applyReport(
+        leg,
+        {
+          venueStatus: report.status,
+          executedQuantity: report.executedQty ?? '0',
+          cumulativeQuote: report.cummulativeQuoteQty ?? '0',
+          venueOrderId: String(report.orderId),
+          at: report.transactTime ?? r.transactionTime ?? this.now(),
+        },
+        [],
+        cause,
+        [
+          audit(leg.id, 'testnet_order.event', {
+            venueStatus: report.status,
+            executedQuantity: report.executedQty ?? null,
+            orderListId: r.orderListId,
+          }),
+        ],
+        false,
+      );
+    }
+    await this.syncList(listId, { venueOrderListId: String(r.orderListId), listStatus: r.listOrderStatus });
+  }
+
+  /**
+   * An exit's state from its halves (and what the venue said of the list): stored and told when it
+   * changed. Then: a cancel asked for while it was unknown goes out; one the venue never had is sent
+   * again; one that sold clears any "no exit" note.
+   */
+  private async syncList(
+    listId: string,
+    venue?: { venueOrderListId?: string; listStatus?: string },
+  ): Promise<void> {
+    const list = await this.store.list(listId);
+    if (!list || this.epoch === null) return;
+    const legs = await this.store.legsOf(listId);
+    const next = exitStateOf(legs, list.status);
+    const patch: Updateable<TestnetOrderListsTable> = {};
+    if (next.status !== list.status) patch.status = next.status;
+    if (next.soldBy && next.soldBy !== list.sold_by) patch.sold_by = next.soldBy;
+    if (venue?.venueOrderListId && venue.venueOrderListId !== list.venue_order_list_id)
+      patch.venue_order_list_id = venue.venueOrderListId;
+    if (venue?.listStatus && venue.listStatus !== list.list_status) patch.list_status = venue.listStatus;
+    if (!Object.keys(patch).length) return;
+    const r = await this.store.apply(this.epoch, {
+      list: { id: listId, patch },
+      audit: patch.status
+        ? [
+            audit(
+              listId,
+              'testnet_order_list.state',
+              { from: list.status, to: patch.status, soldBy: next.soldBy },
+              'testnet_order_list',
+            ),
+          ]
+        : [],
+      now: new Date(this.now()),
+    });
+    let entry = (await this.store.order(list.entry_order_id)) ?? null;
+    if (entry && next.status === 'done' && entry.exit_note) {
+      const cleared = await this.store.apply(this.epoch, {
+        order: { id: entry.id, patch: { exit_note: null } },
+        audit: [audit(entry.id, 'testnet_order.exit_sold', { soldBy: next.soldBy })],
+        now: new Date(this.now()),
+      });
+      entry = cleared.order ?? entry;
+    }
+    if (entry) await this.publishOrder(entry);
+    const after = r.list;
+    if (!after) return;
+    const s = this.sessions.get(after.user_id);
+    if (after.status === 'open' && after.cancel_requested_at && s)
+      await this.sendCancelList(s, after.id, 'cancel');
+    if (after.status === 'not_placed' && entry)
+      void this.enqueue(entry.user_id, () => this.placeExit(entry.id, null));
+  }
+
+  private async onList(s: Session, l: ListStatus): Promise<void> {
+    if (!UUID.test(l.C)) return;
+    const list = await this.store.list(l.C);
+    if (!list || list.user_id !== s.userId) return;
+    await this.store.apply(this.epoch!, {
+      audit: [
+        audit(
+          list.id,
+          'testnet_order_list.event',
+          {
+            listStatusType: l.l,
+            listOrderStatus: l.L,
+            orderListId: l.g,
+            ...(l.r && l.r !== 'NONE' ? { rejectReason: l.r } : {}),
+          },
+          'testnet_order_list',
+        ),
+      ],
+      now: new Date(this.now()),
+    });
+    await this.syncList(list.id, { venueOrderListId: String(l.g), listStatus: l.L });
+  }
+
+  /** Cancels an automatic buy's exit, both halves at once, and records why the trade has none. */
+  private async cancelExit(listId: string, why: TestnetNoExitReason): Promise<void> {
+    const list = await this.store.list(listId);
+    if (!list || this.epoch === null) return;
+    const entry = await this.store.order(list.entry_order_id);
+    if (entry) await this.markNoExit(entry, why);
+    if (!['new', 'sending', 'unknown', 'open'].includes(list.status)) return;
+    const now = new Date(this.now());
+    if (!list.cancel_requested_at)
+      await this.store.apply(this.epoch, {
+        list: { id: listId, patch: { cancel_requested_at: now } },
+        audit: [
+          audit(
+            listId,
+            'testnet_order_list.cancel_pending',
+            { status: list.status, cause: why },
+            'testnet_order_list',
+          ),
+        ],
+        now,
+      });
+    const s = this.sessions.get(list.user_id);
+    if (s && list.status === 'open') await this.sendCancelList(s, listId, why);
+  }
+
+  private async sendCancelList(s: Session, listId: string, cause: string): Promise<void> {
+    const list = await this.store.list(listId);
+    if (!list || this.epoch === null) return;
+    await this.store.apply(this.epoch, {
+      audit: [
+        audit(
+          listId,
+          'testnet_order_list.cancel_sent',
+          {
+            request: {
+              method: 'DELETE',
+              path: '/api/v3/orderList',
+              symbol: list.symbol,
+              listClientOrderId: listId,
+            },
+            cause,
+          },
+          'testnet_order_list',
+        ),
+      ],
+      now: new Date(this.now()),
+    });
+    try {
+      const r = await this.rest.cancelOrderList(s.keys, s.userId, list.symbol, listId);
+      await this.applyList(listId, r, 'response');
+    } catch (err) {
+      const e = err instanceof VenueError ? err : new VenueError('unknown', null, null, String(err));
+      await this.store.apply(this.epoch, {
+        audit: [
+          audit(
+            listId,
+            'testnet_order_list.response',
+            { httpStatus: e.httpStatus, error: { kind: e.kind, code: e.code, message: e.venueMessage } },
+            'testnet_order_list',
+          ),
+        ],
+        now: new Date(this.now()),
+      });
+      // Not open any more (a half sold), or no answer: ask the venue about each half.
+      for (const leg of await this.store.legsOf(listId)) await this.reconcileOrder(s, leg);
+      await this.syncList(listId);
+    }
+  }
+
+  /**
+   * The stop button: decisions still waiting are not sent, live automatic buys are cancelled, exits
+   * go, and no trade of the user's gets an exit afterwards. What was bought stays in the balance.
+   */
+  private async stopAuto(userId: string): Promise<void> {
+    for (const p of await this.store.pendingDecisions(userId))
+      await this.notSent(p.decision, 'switched_off', null);
+    for (const row of await this.store.liveAutoEntries(userId)) {
+      await this.markNoExit(row, 'stopped');
+      await this.cancel(row.id, 'stopped');
+    }
+    for (const list of await this.store.liveLists(userId)) await this.cancelExit(list.id, 'stopped');
+    for (const entry of await this.store.entriesWithoutExit(userId)) await this.noExit(entry, 'stopped');
+    await this.store.apply(this.epoch!, {
+      audit: [audit(userId, 'testnet_auto.stopped', { userId }, 'testnet')],
+      now: new Date(this.now()),
+    });
+  }
+
   // ----- the day's loss -----
 
   private async dayLoss(userId: string): Promise<string> {
@@ -1343,8 +2220,10 @@ export class TestnetDesk {
     );
   }
 
-  private publishOrder(row: TestnetOrderRow): Promise<void> {
-    return this.publish(row.user_id, 'testnet.order', { order: testnetOrderFromRow(row) });
+  private async publishOrder(row: TestnetOrderRow): Promise<void> {
+    const list =
+      row.source === 'auto' && row.role === 'entry' ? ((await this.store.listOf(row.id)) ?? null) : null;
+    await this.publish(row.user_id, 'testnet.order', { order: testnetOrderFromRow(row, list) });
   }
 
   private async publishAccount(userId: string): Promise<void> {
@@ -1408,6 +2287,9 @@ export class TestnetDesk {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Why an order is cancelled: the user, the kill switch, its setup ending, or the stop button (ADR 028). */
+type CancelCause = 'cancel' | 'kill_switch' | 'setup_ended' | 'stopped';
 
 function stateOf(row: TestnetOrderRow): OrderState {
   return {

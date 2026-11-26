@@ -124,8 +124,9 @@ export class PracticeController {
 
 /**
  * Automatic practice trading (REQUIREMENTS §11 revision 5, ADR 022): the caller's own rules, switch,
- * stop button and decision log. Every role has it for their own practice account only. It places
- * practice orders only: nothing here reaches an exchange.
+ * stop button and decision log. Every role has it for their own practice account only, and its
+ * copy on their own test-network account (ADR 028). Nothing here reaches an exchange: the broker
+ * places the orders.
  */
 @Controller('practice/automatic')
 @Access('practice.own')
@@ -162,13 +163,37 @@ export class PracticeAutomaticController {
     return this.automatic.switchOff(req.user!, meta(req));
   }
 
-  /** 200 once its automatic orders are cancelled, or 202 while the broker has not applied it yet. */
+  /**
+   * 200 once its automatic orders are cancelled, on the practice account and on the test network,
+   * or 202 while the broker has not applied it yet.
+   */
   @Post('stop')
   @HttpCode(200)
   async stop(@Req() req: ApiRequest, @Res({ passthrough: true }) res: Response): Promise<PracticeStrategy> {
     const { strategy, settled } = await this.automatic.stop(req.user!, meta(req));
     if (!settled) res.status(202);
     return strategy;
+  }
+
+  /**
+   * "Also on the test network" (ADR 028): each automatic buy is placed on the caller's own
+   * test-network account too. Confirms the rules at `version`: 409 when they changed since; 422
+   * (`ORDER_REFUSED`, with an AUTO_TESTNET_UNAVAILABLE reason) when it cannot be on.
+   */
+  @Post('testnet/on')
+  @HttpCode(200)
+  testnetOn(
+    @Body(new ZodPipe(AutoSwitchOnRequestSchema)) body: z.infer<typeof AutoSwitchOnRequestSchema>,
+    @Req() req: ApiRequest,
+  ): Promise<PracticeStrategy> {
+    return this.automatic.testnetOn(req.user!, body.version, meta(req));
+  }
+
+  /** Always allowed; already off changes nothing. */
+  @Post('testnet/off')
+  @HttpCode(200)
+  testnetOff(@Req() req: ApiRequest): Promise<PracticeStrategy> {
+    return this.automatic.testnetOff(req.user!, meta(req));
   }
 
   @Get('decisions')

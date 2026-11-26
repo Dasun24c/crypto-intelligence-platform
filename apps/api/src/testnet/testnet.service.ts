@@ -141,7 +141,7 @@ export class TestnetService {
       );
     const existing = await this.repo.key(user.id);
     if (existing && !replace) return { key: testnetKeyFromRow(existing), created: false };
-    if (existing && (await this.repo.openCount(user.id)) > 0)
+    if (existing && (await this.repo.liveCount(user.id)) > 0)
       throw new ProblemError('CONFLICT', 'Cancel your open test-network orders before replacing the key.');
     const keyId = uuidv7();
     const pair = generateKeyPairSync('ed25519');
@@ -260,7 +260,7 @@ export class TestnetService {
   async deleteKey(user: AuthenticatedUser, meta: RequestMeta): Promise<void> {
     const existing = await this.repo.key(user.id);
     if (!existing) return;
-    if ((await this.repo.openCount(user.id)) > 0)
+    if ((await this.repo.liveCount(user.id)) > 0)
       throw new ProblemError('CONFLICT', 'Cancel your open test-network orders before removing the key.');
     await this.db.transaction().execute(async (trx) => {
       await trx.deleteFrom('trading.testnet_keys').where('user_id', '=', user.id).execute();
@@ -277,7 +277,8 @@ export class TestnetService {
   /**
    * Accepts an order for the broker to send, after the same checks it makes (the broker checks
    * again before the order leaves). A retried submission returns the order it made the first time;
-   * a refused order is kept, with its reason, and answered `422 ORDER_REFUSED`.
+   * a refused order is kept, with its reason, and answered `422 ORDER_REFUSED`. It is always a
+   * person's own order: only the broker makes automatic ones (ADR 028).
    */
   async place(
     user: AuthenticatedUser,
@@ -331,6 +332,8 @@ export class TestnetService {
             user_id: user.id,
             // A refused order may come before any key exists: it records the nil id.
             key_id: key?.key_id ?? '00000000-0000-0000-0000-000000000000',
+            source: 'manual',
+            role: 'entry',
             client_order_id: body.clientOrderId,
             symbol: body.symbol,
             side: body.side,
@@ -390,7 +393,14 @@ export class TestnetService {
   ): Promise<{ order: TestnetOrder; settled: boolean }> {
     const row = await this.repo.order(user.id, id);
     if (!row) throw new ProblemError('NOT_FOUND', 'No such test-network order.');
-    if (!LIVE.has(row.status)) return { order: testnetOrderFromRow(row), settled: true };
+    if (!LIVE.has(row.status)) return { order: await this.repo.toOrder(row), settled: true };
+    // Proposal 004 (§4.3): an automatic exit is cancelled only by "Stop automatic trading" or the
+    // admin kill switch, never one half at a time (the venue would cancel both).
+    if (row.order_list_id)
+      throw new ProblemError(
+        'CONFLICT',
+        'This is an automatic exit: it is cancelled only by "Stop automatic trading" (or an admin’s kill switch).',
+      );
     await this.audit.record(
       event(user, meta, 'testnet_order.cancel_requested', id, 'testnet_order', { status: row.status }),
     );
@@ -400,7 +410,7 @@ export class TestnetService {
       return r && !LIVE.has(r.status) ? r : null;
     });
     const latest = settled ?? (await this.repo.order(user.id, id))!;
-    return { order: testnetOrderFromRow(latest), settled: settled !== null };
+    return { order: await this.repo.toOrder(latest), settled: settled !== null };
   }
 
   /**
@@ -423,12 +433,21 @@ export class TestnetService {
       return r && checkedAt >= asked - 1_000 ? r : null;
     }, KEY_WAIT_MS);
     const latest = settled ?? (await this.repo.order(user.id, id))!;
-    return { order: testnetOrderFromRow(latest), settled: settled !== null };
+    return { order: await this.repo.toOrder(latest), settled: settled !== null };
   }
 
   /** Asks the broker to reconcile the user's orders and balances with the venue now. */
   async sync(user: AuthenticatedUser): Promise<void> {
     await this.command('sync', { user: user.id });
+  }
+
+  /**
+   * The user pressed "Stop automatic trading" (ADR 028): the desk cancels their automatic buys and
+   * exits on the test network. What was bought stays in their test balance. The practice module
+   * calls this after it has stopped automatic practice trading and switched the copy off.
+   */
+  async stopAutomatic(userId: string): Promise<void> {
+    await this.command('stop_auto', { user: userId });
   }
 
   // ----- the kill switch (TRD-16) -----

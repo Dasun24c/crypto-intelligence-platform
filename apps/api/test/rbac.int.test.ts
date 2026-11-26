@@ -248,6 +248,10 @@ const ENDPOINTS: Endpoint[] = [
   { method: 'POST', path: '/api/v1/practice/automatic/off', policy: 'practice.own' },
   { method: 'POST', path: '/api/v1/practice/automatic/stop', policy: 'practice.own' },
   { method: 'GET', path: '/api/v1/practice/automatic/decisions', policy: 'practice.own' },
+  // Phase 17: its copy on the user's own test-network account (every role). An empty body fails
+  // validation (400) after the guard; switching off with nothing on changes nothing.
+  { method: 'POST', path: '/api/v1/practice/automatic/testnet/on', policy: 'practice.own', body: {} },
+  { method: 'POST', path: '/api/v1/practice/automatic/testnet/off', policy: 'practice.own' },
   { method: 'GET', path: '/api/v1/admin/settings/practice', policy: 'settings.manage' },
   { method: 'PUT', path: '/api/v1/admin/settings/practice', policy: 'settings.manage', body: {} },
   // Phase 15: the test network, on the user's own test-network account (every role); its limits and

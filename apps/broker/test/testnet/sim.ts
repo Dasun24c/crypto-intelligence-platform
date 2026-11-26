@@ -7,11 +7,16 @@
  * It only listens: it is an HTTP and WebSocket server on this machine and never opens a connection.
  *
  * It follows Binance's documented Spot API for what the adapter uses: signed REST orders and queries with
- * Ed25519 keys, the WebSocket API's session logon and User Data Stream subscription (execution reports and
- * account positions), market streams (bookTicker, partial depth), symbol filters, request-weight and order
- * rate limits, and the venue's faults: dropped requests and responses, -1007 timeouts, 503s, cut user
- * streams, a network black hole and the monthly reset. Amounts are exact (BigInt fixed point at 1e8) and
- * formatted with 8 decimals as Binance does. Everything is kept in memory.
+ * Ed25519 keys, OCO order lists, the WebSocket API's session logon and User Data Stream subscription
+ * (execution reports, list statuses and account positions), market streams (bookTicker, partial depth),
+ * symbol filters, request-weight and order rate limits, and the venue's faults: dropped requests and
+ * responses, -1007 timeouts, 503s, cut user streams, a network black hole and the monthly reset. Amounts are
+ * exact (BigInt fixed point at 1e8) and formatted with 8 decimals as Binance does. Everything is kept in
+ * memory.
+ *
+ * Single orders are LIMIT and MARKET. Order lists are sell OCOs (Phase 17's exits): a LIMIT_MAKER above the
+ * last traded price and a STOP_LOSS or STOP_LOSS_LIMIT below it, sharing one quantity; the stop waits off the
+ * book and triggers on the pair's trades. A buy list, or a TAKE_PROFIT leg, is refused.
  *
  * Erasable TypeScript only (no enums, namespaces or parameter properties), so Node runs it directly with
  * type stripping; it imports only `node:*` built-ins and `ws`.
@@ -66,11 +71,15 @@ export interface SimOptions {
   log?: (line: string) => void;
 }
 
+/** The new-order requests a one-shot fault can hit: `/api/v3/order` unless the fault names the other. */
+export type OrderPath = '/api/v3/order' | '/api/v3/orderList/oco';
+
+/** One-shot faults hit the next new order on their `path`; the others act at once. */
 export type ChaosMode =
-  | { mode: 'drop-request' }
-  | { mode: 'drop-response' }
-  | { mode: 'timeout-1007' }
-  | { mode: 'error-503' }
+  | { mode: 'drop-request'; path?: OrderPath }
+  | { mode: 'drop-response'; path?: OrderPath }
+  | { mode: 'timeout-1007'; path?: OrderPath }
+  | { mode: 'error-503'; path?: OrderPath }
   | { mode: 'cut-user-streams' }
   | { mode: 'blackhole'; ms: number };
 
@@ -80,15 +89,34 @@ export interface SimOrder {
   apiKey: string;
   symbol: string;
   side: 'BUY' | 'SELL';
-  type: 'LIMIT' | 'MARKET';
+  /** LIMIT_MAKER, STOP_LOSS and STOP_LOSS_LIMIT orders are the legs of order lists. */
+  type: 'LIMIT' | 'MARKET' | 'LIMIT_MAKER' | 'STOP_LOSS' | 'STOP_LOSS_LIMIT';
   timeInForce: string;
   price: string;
+  /** A stop's trigger price; "0.00000000" for other orders. */
+  stopPrice: string;
   origQty: string;
   executedQty: string;
   cummulativeQuoteQty: string;
   status: string;
+  /** The order list the order is a leg of, or -1. */
+  orderListId: number;
   time: number;
   updateTime: number;
+}
+
+/** An OCO order list as the venue holds it. */
+export interface SimOrderList {
+  orderListId: number;
+  listClientOrderId: string;
+  apiKey: string;
+  symbol: string;
+  contingencyType: 'OCO';
+  listStatusType: 'EXEC_STARTED' | 'ALL_DONE';
+  listOrderStatus: 'EXECUTING' | 'ALL_DONE';
+  /** The legs, the stop-loss leg first (as Binance lists them). */
+  orders: { orderId: number; clientOrderId: string }[];
+  transactionTime: number;
 }
 
 export interface TestnetSim {
@@ -96,16 +124,24 @@ export interface TestnetSim {
   url: string;
   /** Registers an Ed25519 public key (PEM) and returns its 64-character API key; the key's account starts with the starting balances. */
   registerKey(publicKeyPem: string, o?: { canTrade?: boolean }): string;
-  /** The monthly reset: wipes every order, trade and balance (back to the starting balances and default books); keys survive; WebSocket API connections are terminated. */
+  /** The monthly reset: wipes every order, order list, trade and balance (back to the starting balances and default books); keys survive; WebSocket API connections are terminated. */
   reset(): void;
-  /** Replaces the market-maker liquidity. New levels that cross accounts' resting orders trade with them first (at the resting price). */
+  /** Replaces the market-maker liquidity. New levels that cross accounts' resting orders trade with them first (at the resting price). The last traded price changes only with trades. */
   setBook(symbol: string, bids: [string, string][], asks: [string, string][]): void;
-  /** A third party's taker order (a limit IOC at `price`, or a market order) hitting resting liquidity, accounts' resting orders included. */
+  /** A third party's taker order (a limit IOC at `price`, or a market order) hitting resting liquidity, accounts' resting orders included. Its trades move the last traded price and trigger the stops they reach. */
   trade(symbol: string, side: 'BUY' | 'SELL', quantity: string, price?: string): void;
+  /**
+   * A trade between other traders at `price`, which becomes the pair's last traded price: accounts' resting
+   * orders at or through it fill in full at their own prices (sells at or below it, buys at or above it), and
+   * the stops it reaches trigger (a sell stop at or above it). Market-maker liquidity is left as it is.
+   */
+  print(symbol: string, price: string): void;
   chaos(c: ChaosMode): void;
   /** The venue's truth, oldest first. */
   orders(apiKey?: string): SimOrder[];
   ordersByClientId(clientOrderId: string): SimOrder[];
+  /** The venue's order lists, oldest first. */
+  orderLists(apiKey?: string): SimOrderList[];
   balances(apiKey: string): { asset: string; free: string; locked: string }[];
   /** Every 429 answered. */
   violations(): { kind: 'weight' | 'orders10s' | 'ordersDay'; at: number; apiKey: string | null }[];
@@ -122,6 +158,7 @@ const ZERO = '0.00000000';
 const MAX_PRICE = 1_000_000n * SCALE;
 const MAX_NOTIONAL = 9_000_000n * SCALE;
 const MAX_NUM_ORDERS = 200;
+const MAX_NUM_ORDER_LISTS = 20;
 const MINUTE = 60_000;
 const TEN_SECONDS = 10_000;
 const DAY = 86_400_000;
@@ -242,6 +279,15 @@ const DEFAULT_BALANCES: Record<string, string> = {
 const BAD_KEY = 'Invalid API-key, IP, or permissions for action.';
 const BAD_SIGNATURE = 'Signature for this request is not valid.';
 const INSUFFICIENT = 'Account has insufficient balance for requested action.';
+const DUPLICATE = 'Duplicate order sent.';
+const UNKNOWN_ORDER = 'Unknown order sent.';
+const NO_SUCH_ORDER = 'Order does not exist.';
+/** An OCO's prices against the last traded price (OCO_BAD_PRICES). */
+const BAD_PRICES = 'The relationship of the prices for the orders is not correct.';
+/** A LIMIT_MAKER that would trade at once (WOULD_MATCH_IMMEDIATELY). */
+const WOULD_TAKE = 'Order would immediately match and take.';
+/** The expiry reason (`eR`) of a leg ended because the other leg traded or triggered. */
+const OCO_TRIGGER = 'OCO_TRIGGER';
 const UNKNOWN_ERROR = 'An unknown error occurred while processing the request.';
 const TIMEOUT_1007 =
   'Timeout waiting for response from backend server. Send status unknown; execution status unknown.';
@@ -289,8 +335,15 @@ type Side = 'BUY' | 'SELL';
 type Stp = 'NONE' | 'EXPIRE_TAKER' | 'EXPIRE_MAKER' | 'EXPIRE_BOTH';
 type TimeInForce = 'GTC' | 'IOC' | 'FOK';
 type OrderStatus = 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELED' | 'EXPIRED' | 'EXPIRED_IN_MATCH';
+type OrderType = SimOrder['type'];
+/** The leg types the stand-in's order lists take. */
+type LegType = 'LIMIT_MAKER' | 'STOP_LOSS' | 'STOP_LOSS_LIMIT';
 
 const STP_MODES: readonly Stp[] = ['NONE', 'EXPIRE_TAKER', 'EXPIRE_MAKER', 'EXPIRE_BOTH'];
+const LEG_TYPES: readonly string[] = ['LIMIT_MAKER', 'STOP_LOSS', 'STOP_LOSS_LIMIT'];
+
+const isLegType = (t: string): t is LegType => LEG_TYPES.includes(t);
+const isStop = (t: OrderType) => t === 'STOP_LOSS' || t === 'STOP_LOSS_LIMIT';
 
 interface Balance {
   free: bigint;
@@ -321,9 +374,11 @@ interface Order {
   apiKey: string;
   symbol: string;
   side: Side;
-  type: 'LIMIT' | 'MARKET';
+  type: OrderType;
   timeInForce: TimeInForce;
   price: bigint;
+  /** A stop's trigger price; 0 for other orders. */
+  stopPrice: bigint;
   origQty: bigint;
   executedQty: bigint;
   cumQuote: bigint;
@@ -331,13 +386,34 @@ interface Order {
   status: OrderStatus;
   time: number;
   updateTime: number;
+  /** When the order started working; -1 for a stop waiting for its trigger. */
   workingTime: number;
   stp: Stp;
   /** GTC limit orders lock their funds and rest; market, IOC and FOK orders pay from the free balance. */
   rests: boolean;
+  /** A stop leg waiting for its trigger, off the book. */
+  pending: boolean;
   /** What is still locked for this order (quote for a buy, base for a sell). */
   locked: bigint;
   entry: Entry | null;
+  /** The order list the order is a leg of. */
+  list: OrderList | null;
+}
+
+/**
+ * An OCO order list: two legs sharing one quantity, the stop-loss leg first as Binance lists them. A sell
+ * list locks its quantity once; the resting leg holds the lock, and a stop that triggers takes it over.
+ */
+interface OrderList {
+  orderListId: number;
+  listClientOrderId: string;
+  apiKey: string;
+  symbol: string;
+  legs: [Order, Order];
+  /** EXECUTING while a leg is open; ALL_DONE once both have ended. */
+  status: 'EXECUTING' | 'ALL_DONE';
+  time: number;
+  updateTime: number;
 }
 
 interface Market {
@@ -355,12 +431,15 @@ interface Market {
   asks: Entry[];
   updateId: number;
   nextTradeId: number;
+  /** The last trade's price; null until the pair first trades (and after a reset). */
+  last: bigint | null;
 }
 
 interface Trade {
   symbol: string;
   id: number;
   orderId: number;
+  orderListId: number;
   apiKey: string;
   price: bigint;
   qty: bigint;
@@ -410,6 +489,8 @@ interface Op {
   now: number;
   events: UserEvent[];
   touched: Map<string, Set<string>>;
+  /** The lowest price each symbol traded at during the change: what sell stops trigger on. */
+  low: Map<string, bigint>;
 }
 
 interface OrderRequest {
@@ -421,6 +502,27 @@ interface OrderRequest {
   qty: bigint | null;
   quoteQty: bigint | null;
   clientOrderId: string;
+  stp: Stp;
+}
+
+interface LegRequest {
+  type: LegType;
+  /** The limit price (LIMIT_MAKER, STOP_LOSS_LIMIT); 0 for a STOP_LOSS. */
+  price: bigint;
+  /** The trigger price (STOP_LOSS, STOP_LOSS_LIMIT); 0 for a LIMIT_MAKER. */
+  stopPrice: bigint;
+  timeInForce: TimeInForce;
+  clientOrderId: string;
+}
+
+/** A sell OCO: `above` is the LIMIT_MAKER, `below` the STOP_LOSS or STOP_LOSS_LIMIT. */
+interface ListRequest {
+  market: Market;
+  side: 'SELL';
+  qty: bigint;
+  above: LegRequest;
+  below: LegRequest;
+  listClientOrderId: string;
   stp: Stp;
 }
 
@@ -469,6 +571,7 @@ class Venue {
   readonly markets = new Map<string, Market>();
   readonly accounts = new Map<string, Account>();
   readonly orders = new Map<number, Order>();
+  readonly lists = new Map<number, OrderList>();
   trades: Trade[] = [];
   readonly now: () => number;
   readonly makerRate: bigint;
@@ -477,7 +580,10 @@ class Venue {
   private readonly deliver: (events: UserEvent[]) => void;
   private readonly changed: (symbols: string[]) => void;
   private readonly dirty = new Set<string>();
+  /** Stop legs waiting for their trigger, oldest first. */
+  private readonly stops = new Set<Order>();
   private nextOrderId = 1;
+  private nextOrderListId = 1;
   private nextSeq = 1;
   private nextExecutionId = 1;
   private nextUid = 1;
@@ -508,6 +614,7 @@ class Venue {
         asks: [],
         updateId: 1,
         nextTradeId: 1,
+        last: null,
       };
       if (m.tick <= 0n || m.step <= 0n)
         throw new Error(`${cfg.symbol}: tickSize and stepSize must be positive`);
@@ -545,9 +652,11 @@ class Venue {
     return apiKey;
   }
 
-  /** The monthly reset. Order and trade ids keep increasing. */
+  /** The monthly reset. Order, order list and trade ids keep increasing. */
   reset(): void {
     this.orders.clear();
+    this.lists.clear();
+    this.stops.clear();
     this.trades = [];
     const now = this.now();
     for (const a of this.accounts.values()) {
@@ -556,6 +665,7 @@ class Venue {
     }
     for (const m of this.markets.values()) {
       this.loadDefaultBook(m);
+      m.last = null;
       m.updateId++;
     }
     this.dirty.clear();
@@ -597,6 +707,34 @@ class Venue {
     this.end(op);
   }
 
+  /** A trade between other traders at `price` (see `TestnetSim.print`). */
+  print(symbol: string, price: string): void {
+    const m = this.market(symbol);
+    const p = dec(price, 'price');
+    if (p <= 0n) throw new Error('The price must be positive');
+    const op = this.begin();
+    // Accounts' resting orders at or through the price trade first, best price first, at their own prices.
+    for (const e of [...m.asks, ...m.bids])
+      if (e.order !== null && e.order.entry === e && (e.side === 'SELL' ? e.price <= p : e.price >= p))
+        this.fill(op, m, e, e.qty, null);
+    m.nextTradeId++;
+    this.printed(op, m, p);
+    this.end(op);
+  }
+
+  /**
+   * Binance's "last traded price", which an OCO's prices are checked against: the last trade's price, or
+   * before the pair's first trade (at the start and after a reset) the middle of its best bid and ask.
+   */
+  lastPrice(m: Market): bigint | null {
+    if (m.last !== null) return m.last;
+    const bid = m.bids[0]?.price;
+    const ask = m.asks[0]?.price;
+    if (bid === undefined || ask === undefined) return bid ?? ask ?? null;
+    const mid = (bid + ask) / 2n;
+    return mid - (mid % m.tick);
+  }
+
   /** Filters, duplicate check and funds; returns the match plan for `place`. */
   check(a: Account, r: OrderRequest, funds = true): Plan {
     const m = r.market;
@@ -619,7 +757,7 @@ class Venue {
       throw filterFailure('MAX_NUM_ORDERS');
     for (const o of this.orders.values())
       if (o.apiKey === a.apiKey && o.clientOrderId === r.clientOrderId && isOpen(o.status))
-        throw new ApiError(400, -2010, 'Duplicate order sent.');
+        throw new ApiError(400, -2010, DUPLICATE);
     const plan = this.plan(m, r.side, {
       limit: r.type === 'LIMIT' ? r.price : null,
       qty: r.qty,
@@ -641,7 +779,6 @@ class Venue {
   place(a: Account, r: OrderRequest, plan: Plan): { order: Order; fills: Fill[] } {
     const m = r.market;
     const op = this.begin();
-    const quoteMode = r.quoteQty !== null;
     const order: Order = {
       orderId: this.nextOrderId++,
       clientOrderId: r.clientOrderId,
@@ -651,6 +788,7 @@ class Venue {
       type: r.type,
       timeInForce: r.timeInForce,
       price: r.type === 'LIMIT' ? r.price : 0n,
+      stopPrice: 0n,
       origQty: r.qty ?? plan.executed,
       executedQty: 0n,
       cumQuote: 0n,
@@ -661,8 +799,10 @@ class Venue {
       workingTime: op.now,
       stp: r.stp,
       rests: r.type === 'LIMIT' && r.timeInForce === 'GTC',
+      pending: false,
       locked: 0n,
       entry: null,
+      list: null,
     };
     this.orders.set(order.orderId, order);
     if (order.rests) {
@@ -675,36 +815,125 @@ class Venue {
       this.touch(op, a.apiKey, asset);
     }
     this.report(op, order, 'NEW');
-    const fokFailed = r.timeInForce === 'FOK' && (plan.executed < order.origQty || plan.takerPrevented);
-    const fills: Fill[] = [];
-    if (!fokFailed) {
-      for (const e of plan.prevented) this.prevent(op, m, e, order);
-      plan.fills.forEach(({ entry, qty }, i) => {
-        const last = i === plan.fills.length - 1;
-        const done = quoteMode ? last && !plan.exhausted && !plan.takerPrevented : undefined;
-        const fill = this.fill(op, m, entry, qty, order, done);
-        if (fill !== null) fills.push(fill);
-      });
-    }
-    if (order.status !== 'FILLED') {
-      if (plan.takerPrevented && !fokFailed) this.finish(op, order, 'EXPIRED_IN_MATCH', 'TRADE_PREVENTION');
-      else if (order.rests) {
-        order.entry = {
-          side: order.side,
-          seq: this.nextSeq++,
-          price: order.price,
-          qty: order.origQty - order.executedQty,
-          order,
-        };
-        this.insert(m, order.entry);
-      } else this.finish(op, order, 'EXPIRED', 'EXPIRED');
-    }
+    const fills = this.execute(op, m, order, plan, r.quoteQty !== null);
     this.end(op);
     return { order, fills };
   }
 
+  /**
+   * A sell OCO's checks, in this order (after its parameters): the pair's filters for each leg (price step,
+   * quantity step, the minimum value at each leg's price, the open orders and lists); LIMIT_MAKER price >
+   * last traded price > stop price; a LIMIT_MAKER that would take; the funds; a client id still in use.
+   */
+  checkList(a: Account, r: ListRequest): void {
+    const m = r.market;
+    const { above, below } = r;
+    for (const leg of [above, below])
+      for (const p of [leg.type === 'STOP_LOSS' ? null : leg.price, isStop(leg.type) ? leg.stopPrice : null])
+        if (p !== null && (p < m.tick || p > MAX_PRICE || p % m.tick !== 0n))
+          throw filterFailure('PRICE_FILTER');
+    if (r.qty < m.minQty || r.qty > m.maxQty || (r.qty - m.minQty) % m.step !== 0n)
+      throw filterFailure('LOT_SIZE');
+    for (const leg of [above, below]) {
+      // A STOP_LOSS sells at market once triggered, so its value is taken at its stop price.
+      const notional = mul(leg.type === 'STOP_LOSS' ? leg.stopPrice : leg.price, r.qty);
+      if (notional < m.minNotional || (leg.type !== 'STOP_LOSS' && notional > MAX_NOTIONAL))
+        throw filterFailure('NOTIONAL');
+    }
+    if (this.openOrders(a.apiKey, m.symbol).length + 2 > MAX_NUM_ORDERS)
+      throw filterFailure('MAX_NUM_ORDERS');
+    if (this.liveLists(a.apiKey, m.symbol).length >= MAX_NUM_ORDER_LISTS)
+      throw filterFailure('MAX_NUM_ORDER_LISTS');
+    const last = this.lastPrice(m);
+    if (last === null ? above.price <= below.stopPrice : above.price <= last || last <= below.stopPrice)
+      throw new ApiError(400, -2010, BAD_PRICES);
+    const bestBid = m.bids[0];
+    if (bestBid !== undefined && above.price <= bestBid.price) throw new ApiError(400, -2010, WOULD_TAKE);
+    // Binance's "Order would trigger immediately." (a sell stop at or above the last traded price) cannot
+    // come next: the price rule above has already refused such a stop.
+    if ((a.balances.get(m.base)?.free ?? 0n) < r.qty) throw new ApiError(400, -2010, INSUFFICIENT);
+    if (above.clientOrderId === below.clientOrderId) throw new ApiError(400, -2010, DUPLICATE);
+    for (const l of this.liveLists(a.apiKey))
+      if (l.listClientOrderId === r.listClientOrderId) throw new ApiError(400, -2010, DUPLICATE);
+    for (const o of this.openOrders(a.apiKey))
+      if (o.clientOrderId === above.clientOrderId || o.clientOrderId === below.clientOrderId)
+        throw new ApiError(400, -2010, DUPLICATE);
+  }
+
+  /** Places a checked sell OCO: the stop leg waits off the book, the LIMIT_MAKER rests and holds the lock. */
+  placeList(a: Account, r: ListRequest): OrderList {
+    const m = r.market;
+    const op = this.begin();
+    const leg = (l: LegRequest): Order => {
+      const o: Order = {
+        orderId: this.nextOrderId++,
+        clientOrderId: l.clientOrderId,
+        apiKey: a.apiKey,
+        symbol: m.symbol,
+        side: r.side,
+        type: l.type,
+        timeInForce: l.timeInForce,
+        price: l.price,
+        stopPrice: l.stopPrice,
+        origQty: r.qty,
+        executedQty: 0n,
+        cumQuote: 0n,
+        origQuoteQty: 0n,
+        status: 'NEW',
+        time: op.now,
+        updateTime: op.now,
+        workingTime: isStop(l.type) ? -1 : op.now,
+        stp: r.stp,
+        rests: l.type !== 'STOP_LOSS' && l.timeInForce === 'GTC',
+        pending: isStop(l.type),
+        locked: 0n,
+        entry: null,
+        list: null,
+      };
+      this.orders.set(o.orderId, o);
+      return o;
+    };
+    // As Binance lists them: the stop-loss leg first (it also gets the lower order id), then the limit maker.
+    const stop = leg(r.below);
+    const maker = leg(r.above);
+    const list: OrderList = {
+      orderListId: this.nextOrderListId++,
+      listClientOrderId: r.listClientOrderId,
+      apiKey: a.apiKey,
+      symbol: m.symbol,
+      legs: [stop, maker],
+      status: 'EXECUTING',
+      time: op.now,
+      updateTime: op.now,
+    };
+    stop.list = list;
+    maker.list = list;
+    this.lists.set(list.orderListId, list);
+    const b = balanceOf(a, m.base);
+    b.free -= r.qty;
+    b.locked += r.qty;
+    maker.locked = r.qty;
+    this.touch(op, a.apiKey, m.base);
+    maker.entry = {
+      side: maker.side,
+      seq: this.nextSeq++,
+      price: maker.price,
+      qty: maker.origQty,
+      order: maker,
+    };
+    this.insert(m, maker.entry);
+    this.stops.add(stop);
+    this.report(op, stop, 'NEW');
+    this.report(op, maker, 'NEW');
+    this.listStatus(op, list);
+    this.end(op);
+    return list;
+  }
+
   cancel(o: Order, cancelId: string): number {
-    if (!isOpen(o.status)) throw new ApiError(400, -2011, 'Unknown order sent.');
+    if (!isOpen(o.status)) throw new ApiError(400, -2011, UNKNOWN_ORDER);
+    // Cancelling one leg of an order list cancels the whole list.
+    if (o.list !== null) return this.cancelList(o.list, cancelId);
     const m = this.market(o.symbol);
     const op = this.begin();
     if (o.entry !== null) this.remove(m, o.entry);
@@ -715,6 +944,56 @@ class Venue {
     this.report(op, o, 'CANCELED', { cancelId });
     this.end(op);
     return op.now;
+  }
+
+  /** Cancels a live list: each open leg CANCELED (with `cancelId` as its `c`), then the list is ALL_DONE. */
+  cancelList(list: OrderList, cancelId: string): number {
+    if (list.status !== 'EXECUTING') throw new ApiError(400, -2011, UNKNOWN_ORDER);
+    const m = this.market(list.symbol);
+    const op = this.begin();
+    for (const o of list.legs) {
+      if (!isOpen(o.status)) continue;
+      this.stops.delete(o);
+      if (o.entry !== null) this.remove(m, o.entry);
+      o.entry = null;
+      o.status = 'CANCELED';
+      o.updateTime = op.now;
+      this.release(op, o);
+      this.report(op, o, 'CANCELED', { cancelId });
+    }
+    this.completeList(op, list);
+    this.end(op);
+    return op.now;
+  }
+
+  /** By order list id (and list client id, when both are given), or the newest list with that client id. */
+  findList(
+    apiKey: string,
+    orderListId: number | null,
+    listClientOrderId: string | null,
+    liveOnly = false,
+  ): OrderList | undefined {
+    if (orderListId !== null) {
+      const l = this.lists.get(orderListId);
+      if (l === undefined || l.apiKey !== apiKey) return undefined;
+      if (listClientOrderId !== null && l.listClientOrderId !== listClientOrderId) return undefined;
+      return l;
+    }
+    let found: OrderList | undefined;
+    for (const l of this.lists.values())
+      if (
+        l.apiKey === apiKey &&
+        l.listClientOrderId === listClientOrderId &&
+        (!liveOnly || l.status === 'EXECUTING')
+      )
+        found = l;
+    return found;
+  }
+
+  liveLists(apiKey: string, symbol?: string): OrderList[] {
+    return [...this.lists.values()].filter(
+      (l) => l.apiKey === apiKey && l.status === 'EXECUTING' && (symbol === undefined || l.symbol === symbol),
+    );
   }
 
   /** By order id (and client order id, when both are given), or the newest order with that client order id. */
@@ -838,6 +1117,38 @@ class Venue {
     return p;
   }
 
+  /**
+   * The matching half of placing an order (and of a stop that triggered): self-trade prevention, the planned
+   * fills, then the rest rests on the book (GTC limit) or expires.
+   */
+  private execute(op: Op, m: Market, order: Order, plan: Plan, quoteMode = false): Fill[] {
+    const fokFailed = order.timeInForce === 'FOK' && (plan.executed < order.origQty || plan.takerPrevented);
+    const fills: Fill[] = [];
+    if (!fokFailed) {
+      for (const e of plan.prevented) this.prevent(op, m, e, order);
+      plan.fills.forEach(({ entry, qty }, i) => {
+        const last = i === plan.fills.length - 1;
+        const done = quoteMode ? last && !plan.exhausted && !plan.takerPrevented : undefined;
+        const fill = this.fill(op, m, entry, qty, order, done);
+        if (fill !== null) fills.push(fill);
+      });
+    }
+    if (order.status !== 'FILLED') {
+      if (plan.takerPrevented && !fokFailed) this.finish(op, order, 'EXPIRED_IN_MATCH', 'TRADE_PREVENTION');
+      else if (order.rests) {
+        order.entry = {
+          side: order.side,
+          seq: this.nextSeq++,
+          price: order.price,
+          qty: order.origQty - order.executedQty,
+          order,
+        };
+        this.insert(m, order.entry);
+      } else this.finish(op, order, 'EXPIRED', 'EXPIRED');
+    }
+    return fills;
+  }
+
   /** One trade at the resting price; `taker` is null for a third party or the market maker. */
   private fill(op: Op, m: Market, entry: Entry, qty: bigint, taker: Order | null, takerDone?: boolean) {
     const price = entry.price;
@@ -846,6 +1157,7 @@ class Venue {
     entry.qty -= qty;
     if (entry.qty === 0n) this.remove(m, entry);
     this.dirty.add(m.symbol);
+    this.printed(op, m, price);
     let fill: Fill | null = null;
     if (taker !== null) {
       taker.executedQty += qty;
@@ -853,6 +1165,7 @@ class Venue {
       taker.updateTime = op.now;
       taker.status = (takerDone ?? taker.executedQty === taker.origQty) ? 'FILLED' : 'PARTIALLY_FILLED';
       fill = this.settle(op, m, taker, qty, price, quote, tradeId, false);
+      this.afterLeg(op, taker);
     }
     const maker = entry.order;
     if (maker !== null) {
@@ -863,8 +1176,16 @@ class Venue {
       if (maker.status === 'FILLED') maker.entry = null;
       this.settle(op, m, maker, qty, price, quote, tradeId, true);
       if (maker.status === 'FILLED') this.release(op, maker);
+      this.afterLeg(op, maker);
     }
     return fill;
+  }
+
+  /** A trade printed at `price`: the pair's last traded price, and the change's lowest. */
+  private printed(op: Op, m: Market, price: bigint): void {
+    m.last = price;
+    const low = op.low.get(m.symbol);
+    if (low === undefined || price < low) op.low.set(m.symbol, price);
   }
 
   /** Moves one side's balances for a trade, records it and reports it. The buyer pays commission in the base asset, the seller in the quote asset. */
@@ -885,22 +1206,20 @@ class Venue {
     const buyer = o.side === 'BUY';
     const commission = buyer ? mul(qty, rate) : mul(quote, rate);
     const commissionAsset = buyer ? m.base : m.quote;
+    // What the order holds locked pays first (nothing, for orders that pay from the free balance).
     if (buyer) {
-      if (o.rests) {
-        // The lock was taken at the order's price; a better fill price frees the difference.
-        const part = minOf(mul(qty, o.price), o.locked);
-        o.locked -= part;
-        quoteBalance.locked -= part;
-        quoteBalance.free += part - quote;
-      } else quoteBalance.free -= quote;
+      // The lock was taken at the order's price; a better fill price frees the difference.
+      const part = minOf(mul(qty, o.price), o.locked);
+      o.locked -= part;
+      quoteBalance.locked -= part;
+      quoteBalance.free += part - quote;
       base.free += qty - commission;
     } else {
-      if (o.rests) {
-        const part = minOf(qty, o.locked);
-        o.locked -= part;
-        base.locked -= part;
-        base.free += part - qty;
-      } else base.free -= qty;
+      // A resting sell, or a stop leg that took over its list's lock when it triggered.
+      const part = minOf(qty, o.locked);
+      o.locked -= part;
+      base.locked -= part;
+      base.free += part - qty;
       quoteBalance.free += quote - commission;
     }
     this.touch(op, a.apiKey, m.base, m.quote);
@@ -908,6 +1227,7 @@ class Venue {
       symbol: m.symbol,
       id: tradeId,
       orderId: o.orderId,
+      orderListId: o.list?.orderListId ?? -1,
       apiKey: o.apiKey,
       price,
       qty,
@@ -942,13 +1262,108 @@ class Venue {
         u: -1,
       },
     });
+    this.afterLeg(op, maker);
   }
 
-  private finish(op: Op, o: Order, status: OrderStatus, executionType: string): void {
+  private finish(
+    op: Op,
+    o: Order,
+    status: OrderStatus,
+    executionType: string,
+    fields?: Record<string, unknown>,
+  ): void {
     o.status = status;
     o.updateTime = op.now;
     this.release(op, o);
-    this.report(op, o, executionType);
+    this.report(op, o, executionType, { fields });
+  }
+
+  /**
+   * Triggers the stops this change's trades reached (a sell stop at or above the lowest price printed),
+   * highest stop first, until none is left: a triggered stop's own trades may reach the next.
+   */
+  private triggerStops(op: Op): void {
+    for (;;) {
+      let next: Order | null = null;
+      for (const s of this.stops) {
+        const low = op.low.get(s.symbol);
+        if (low !== undefined && low <= s.stopPrice && (next === null || s.stopPrice > next.stopPrice))
+          next = s;
+      }
+      if (next === null) return;
+      this.trigger(op, next);
+    }
+  }
+
+  /**
+   * A stop leg's trigger: the list's other leg expires (OCO_TRIGGER) and hands over its lock, then a
+   * STOP_LOSS sells at market and a STOP_LOSS_LIMIT becomes a limit order at its price.
+   */
+  private trigger(op: Op, stop: Order): void {
+    const m = this.market(stop.symbol);
+    this.stops.delete(stop);
+    stop.pending = false;
+    stop.workingTime = op.now;
+    stop.updateTime = op.now;
+    const list = stop.list;
+    for (const other of list?.legs ?? [])
+      if (other !== stop && isOpen(other.status)) {
+        stop.locked += other.locked;
+        other.locked = 0n;
+        this.expireLeg(op, other);
+      }
+    const plan = this.plan(m, stop.side, {
+      limit: stop.type === 'STOP_LOSS_LIMIT' ? stop.price : null,
+      qty: stop.origQty - stop.executedQty,
+      quote: null,
+      apiKey: stop.apiKey,
+      stp: stop.stp,
+    });
+    this.execute(op, m, stop, plan);
+    if (list !== null) this.completeList(op, list);
+  }
+
+  /** A leg ends because the other leg of its list traded or triggered. */
+  private expireLeg(op: Op, leg: Order): void {
+    this.stops.delete(leg);
+    if (leg.entry !== null) this.remove(this.market(leg.symbol), leg.entry);
+    leg.entry = null;
+    this.finish(op, leg, 'EXPIRED', 'EXPIRED', { eR: OCO_TRIGGER });
+  }
+
+  /** After a leg traded (even in part) or ended by itself: the other open leg expires, and the list may be done. */
+  private afterLeg(op: Op, leg: Order): void {
+    const list = leg.list;
+    if (list === null) return;
+    for (const other of list.legs) if (other !== leg && isOpen(other.status)) this.expireLeg(op, other);
+    this.completeList(op, list);
+  }
+
+  /** Once both legs have ended the list is ALL_DONE, told with a `listStatus` event. */
+  private completeList(op: Op, list: OrderList): void {
+    if (list.status === 'ALL_DONE' || list.legs.some((o) => isOpen(o.status))) return;
+    list.status = 'ALL_DONE';
+    list.updateTime = op.now;
+    this.listStatus(op, list);
+  }
+
+  private listStatus(op: Op, list: OrderList): void {
+    op.events.push({
+      apiKey: list.apiKey,
+      event: {
+        e: 'listStatus',
+        E: op.now,
+        s: list.symbol,
+        g: list.orderListId,
+        c: 'OCO',
+        l: list.status === 'ALL_DONE' ? 'ALL_DONE' : 'EXEC_STARTED',
+        L: list.status,
+        r: 'NONE',
+        C: list.listClientOrderId,
+        T: op.now,
+        O: list.legs.map((o) => ({ s: o.symbol, i: o.orderId, c: o.clientOrderId })),
+      },
+    });
   }
 
   /** Unlocks what an order that will not trade any more still holds. */
@@ -988,11 +1403,15 @@ class Venue {
   }
 
   private begin(): Op {
-    return { now: this.now(), events: [], touched: new Map() };
+    return { now: this.now(), events: [], touched: new Map(), low: new Map() };
   }
 
-  /** Adds `outboundAccountPosition` (after the execution reports) for every account whose balances moved, then delivers. */
+  /**
+   * Triggers the stops the change's trades reached, adds `outboundAccountPosition` (after the execution
+   * reports) for every account whose balances moved, then delivers.
+   */
   private end(op: Op): void {
+    this.triggerStops(op);
     for (const [apiKey, assets] of op.touched) {
       const a = this.accounts.get(apiKey);
       if (a === undefined) continue;
@@ -1039,9 +1458,9 @@ class Venue {
         f: o.timeInForce,
         q: fmt(o.origQty),
         p: fmt(o.price),
-        P: ZERO,
+        P: fmt(o.stopPrice),
         F: ZERO,
-        g: -1,
+        g: o.list?.orderListId ?? -1,
         C: extra.cancelId === undefined ? '' : o.clientOrderId,
         x: executionType,
         X: o.status,
@@ -1055,7 +1474,7 @@ class Venue {
         T: op.now,
         t: f === undefined ? -1 : f.tradeId,
         I: this.nextExecutionId++,
-        w: o.rests && isOpen(o.status),
+        w: o.rests && !o.pending && isOpen(o.status),
         m: extra.maker ?? false,
         M: false,
         O: o.time,
@@ -1083,12 +1502,28 @@ function simOrder(o: Order): SimOrder {
     type: o.type,
     timeInForce: o.timeInForce,
     price: fmt(o.price),
+    stopPrice: fmt(o.stopPrice),
     origQty: fmt(o.origQty),
     executedQty: fmt(o.executedQty),
     cummulativeQuoteQty: fmt(o.cumQuote),
     status: o.status,
+    orderListId: o.list?.orderListId ?? -1,
     time: o.time,
     updateTime: o.updateTime,
+  };
+}
+
+function simOrderList(l: OrderList): SimOrderList {
+  return {
+    orderListId: l.orderListId,
+    listClientOrderId: l.listClientOrderId,
+    apiKey: l.apiKey,
+    symbol: l.symbol,
+    contingencyType: 'OCO',
+    listStatusType: l.status === 'ALL_DONE' ? 'ALL_DONE' : 'EXEC_STARTED',
+    listOrderStatus: l.status,
+    orders: l.legs.map((o) => ({ orderId: o.orderId, clientOrderId: o.clientOrderId })),
+    transactionTime: l.updateTime,
   };
 }
 
@@ -1132,7 +1567,7 @@ function queryOrderJson(o: Order) {
   return {
     symbol: o.symbol,
     orderId: o.orderId,
-    orderListId: -1,
+    orderListId: o.list?.orderListId ?? -1,
     clientOrderId: o.clientOrderId,
     price: fmt(o.price),
     origQty: fmt(o.origQty),
@@ -1142,15 +1577,81 @@ function queryOrderJson(o: Order) {
     timeInForce: o.timeInForce,
     type: o.type,
     side: o.side,
-    stopPrice: ZERO,
+    stopPrice: fmt(o.stopPrice),
     icebergQty: ZERO,
     time: o.time,
     updateTime: o.updateTime,
-    isWorking: true,
+    isWorking: o.workingTime !== -1,
     workingTime: o.workingTime,
     origQuoteOrderQty: fmt(o.origQuoteQty),
     selfTradePreventionMode: o.stp,
   };
+}
+
+/** A cancelled order, as `DELETE /api/v3/order` answers and `DELETE /api/v3/orderList` reports each leg. */
+function cancelJson(o: Order, cancelId: string, transactTime: number) {
+  return {
+    symbol: o.symbol,
+    origClientOrderId: o.clientOrderId,
+    orderId: o.orderId,
+    orderListId: o.list?.orderListId ?? -1,
+    clientOrderId: cancelId,
+    transactTime,
+    price: fmt(o.price),
+    origQty: fmt(o.origQty),
+    executedQty: fmt(o.executedQty),
+    origQuoteOrderQty: fmt(o.origQuoteQty),
+    cummulativeQuoteQty: fmt(o.cumQuote),
+    status: o.status,
+    timeInForce: o.timeInForce,
+    type: o.type,
+    side: o.side,
+    ...(isStop(o.type) ? { stopPrice: fmt(o.stopPrice) } : {}),
+    selfTradePreventionMode: o.stp,
+  };
+}
+
+/** A leg in an order list's answer (`orderReports`); FULL adds the fills, which a new list never has. */
+function legJson(o: Order, respType: string) {
+  const ack = {
+    symbol: o.symbol,
+    orderId: o.orderId,
+    orderListId: o.list?.orderListId ?? -1,
+    clientOrderId: o.clientOrderId,
+    transactTime: o.time,
+  };
+  if (respType === 'ACK') return ack;
+  const result = {
+    ...ack,
+    price: fmt(o.price),
+    origQty: fmt(o.origQty),
+    executedQty: fmt(o.executedQty),
+    origQuoteOrderQty: fmt(o.origQuoteQty),
+    cummulativeQuoteQty: fmt(o.cumQuote),
+    status: o.status,
+    timeInForce: o.timeInForce,
+    type: o.type,
+    side: o.side,
+    ...(isStop(o.type) ? { stopPrice: fmt(o.stopPrice) } : {}),
+    workingTime: o.workingTime,
+    selfTradePreventionMode: o.stp,
+  };
+  return respType === 'RESULT' ? result : { ...result, fills: [] };
+}
+
+/** An order list as `GET /api/v3/orderList` answers it; with `respType`, as a new list's answer (with `orderReports`). */
+function listJson(l: OrderList, respType?: string) {
+  const list = {
+    orderListId: l.orderListId,
+    contingencyType: 'OCO',
+    listStatusType: l.status === 'ALL_DONE' ? 'ALL_DONE' : 'EXEC_STARTED',
+    listOrderStatus: l.status,
+    listClientOrderId: l.listClientOrderId,
+    transactionTime: l.updateTime,
+    symbol: l.symbol,
+    orders: l.legs.map((o) => ({ symbol: o.symbol, orderId: o.orderId, clientOrderId: o.clientOrderId })),
+  };
+  return respType === undefined ? list : { ...list, orderReports: l.legs.map((o) => legJson(o, respType)) };
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1421,6 +1922,7 @@ const CHAOS_MODES: readonly ChaosMode['mode'][] = [
   'cut-user-streams',
   'blackhole',
 ];
+const ORDER_PATHS: readonly OrderPath[] = ['/api/v3/order', '/api/v3/orderList/oco'];
 
 export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
   const now = o.now ?? (() => Date.now());
@@ -1441,7 +1943,7 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
   const requestLog: RequestRecord[] = [];
   const dirtySymbols = new Set<string>();
   let flushScheduled = false;
-  let oneShot: OneShot | null = null;
+  let oneShot: { mode: OneShot; path: OrderPath } | null = null;
   let blackholeTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
 
@@ -1497,10 +1999,11 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
     );
   }
 
-  function useOrder(apiKey: string, at: number): { tenSeconds: Counter; day: Counter } {
+  /** Room for `n` new orders in the account's order counts (an OCO list counts as 2). */
+  function useOrder(apiKey: string, at: number, n = 1): { tenSeconds: Counter; day: Counter } {
     const tenSeconds = counter(orders10s, apiKey, TEN_SECONDS, at);
     const day = counter(ordersDay, apiKey, DAY, at);
-    if (tenSeconds.count >= limits.ordersPer10s) {
+    if (tenSeconds.count + n > limits.ordersPer10s) {
       violationLog.push({ kind: 'orders10s', at, apiKey });
       throw new ApiError(
         429,
@@ -1510,7 +2013,7 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
         tenSeconds.start + TEN_SECONDS,
       );
     }
-    if (day.count >= limits.ordersPerDay) {
+    if (day.count + n > limits.ordersPerDay) {
       violationLog.push({ kind: 'ordersDay', at, apiKey });
       throw new ApiError(
         429,
@@ -1596,18 +2099,86 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
       if (byQty) qty = amount(p, 'quantity');
       else quoteQty = amount(p, 'quoteOrderQty');
     }
-    const clientOrderId = p.get('newClientOrderId') || randomId(22);
-    if (!/^[\w-]{1,36}$/.test(clientOrderId)) throw illegal('newClientOrderId', '^[a-zA-Z0-9-_]{1,36}$');
+    const clientOrderId = clientId(p, 'newClientOrderId');
+    const stp = stpOf(p);
+    return {
+      request: { market, side, type, timeInForce, price, qty, quoteQty, clientOrderId, stp },
+      respType: respTypeOf(p, 'FULL'),
+    };
+  }
+
+  /** A client id parameter, or a random one when it is not sent. */
+  function clientId(p: Map<string, string>, name: string): string {
+    const id = p.get(name) || randomId(22);
+    if (!/^[\w-]{1,36}$/.test(id)) throw illegal(name, '^[a-zA-Z0-9-_]{1,36}$');
+    return id;
+  }
+
+  function stpOf(p: Map<string, string>): Stp {
     const stp = p.get('selfTradePreventionMode') || defaultStp;
     if (!STP_MODES.includes(stp as Stp))
       throw new ApiError(400, -2010, 'This symbol does not allow the specified self-trade prevention mode.');
-    const respType = p.get('newOrderRespType') || 'FULL';
+    return stp as Stp;
+  }
+
+  function respTypeOf(p: Map<string, string>, fallback: string): string {
+    const respType = p.get('newOrderRespType') || fallback;
     if (respType !== 'ACK' && respType !== 'RESULT' && respType !== 'FULL')
       throw illegal('newOrderRespType', 'ACK, RESULT, FULL');
+    return respType;
+  }
+
+  /**
+   * `POST /api/v3/orderList/oco`'s parameters, checked in this order: symbol, side, quantity, the leg types
+   * (-1158 for a type the stand-in's lists do not take, -1168 for two limit makers, -1014 for two stops),
+   * the legs' places for the side (-1197, -1165), then each leg's prices and time in force, the client ids,
+   * the self-trade prevention mode and the answer's form (RESULT when it is not sent).
+   */
+  function parseList(p: Map<string, string>): { request: ListRequest; respType: string } {
+    const market = marketOf(p);
+    const side = need(p, 'side');
+    if (side !== 'BUY' && side !== 'SELL') throw new ApiError(400, -1117, 'Invalid side.');
+    const qty = amount(p, 'quantity');
+    const aboveType = need(p, 'aboveType');
+    const belowType = need(p, 'belowType');
+    if (!isLegType(aboveType) || !isLegType(belowType))
+      throw new ApiError(400, -1158, 'Order type not supported in OCO.');
+    if (aboveType === 'LIMIT_MAKER' && belowType === 'LIMIT_MAKER')
+      throw new ApiError(400, -1168, 'At least one OCO order must be contingent.');
+    if (isStop(aboveType) && isStop(belowType))
+      throw new ApiError(400, -1014, 'Unsupported order combination.');
+    if (side === 'SELL' && isStop(aboveType))
+      throw new ApiError(400, -1197, 'A stop loss order in a sell OCO must be below.');
+    if (side === 'BUY' && aboveType === 'LIMIT_MAKER')
+      throw new ApiError(400, -1165, 'A limit order in a buy OCO must be below.');
+    // The stand-in holds sell lists only: an exit's target above the price and its stop below.
+    if (side === 'BUY') throw new ApiError(400, -1014, 'Unsupported order combination.');
+    const above = parseLeg(p, 'above', aboveType);
+    const below = parseLeg(p, 'below', belowType);
+    const listClientOrderId = clientId(p, 'listClientOrderId');
+    const stp = stpOf(p);
     return {
-      request: { market, side, type, timeInForce, price, qty, quoteQty, clientOrderId, stp: stp as Stp },
-      respType,
+      request: { market, side, qty, above, below, listClientOrderId, stp },
+      respType: respTypeOf(p, 'RESULT'),
     };
+  }
+
+  /** One leg's parameters (`abovePrice`, `belowStopPrice`, `belowTimeInForce`, `aboveClientOrderId`...). */
+  function parseLeg(p: Map<string, string>, at: 'above' | 'below', type: LegType): LegRequest {
+    const limit = type !== 'STOP_LOSS';
+    const stop = isStop(type);
+    const price = limit ? amount(p, `${at}Price`) : 0n;
+    const stopPrice = stop ? amount(p, `${at}StopPrice`) : 0n;
+    let timeInForce: TimeInForce = 'GTC';
+    if (type === 'STOP_LOSS_LIMIT') {
+      const tif = need(p, `${at}TimeInForce`);
+      if (tif !== 'GTC' && tif !== 'IOC' && tif !== 'FOK')
+        throw new ApiError(400, -1115, 'Invalid timeInForce.');
+      timeInForce = tif;
+    } else if (present(p, `${at}TimeInForce`)) throw notRequired(`${at}TimeInForce`);
+    if (!limit && present(p, `${at}Price`)) throw notRequired(`${at}Price`);
+    if (!stop && present(p, `${at}StopPrice`)) throw notRequired(`${at}StopPrice`);
+    return { type, price, stopPrice, timeInForce, clientOrderId: clientId(p, `${at}ClientOrderId`) };
   }
 
   function newOrder(c: Ctx) {
@@ -1629,6 +2200,21 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
     return {};
   }
 
+  /** A new OCO: counts as two orders, and its answer lists the stop-loss leg first. */
+  function newOrderList(c: Ctx) {
+    const a = signed(c, true);
+    const counts = useOrder(a.apiKey, c.at, 2);
+    const { request, respType } = parseList(c.params);
+    venue.checkList(a, request);
+    const list = venue.placeList(a, request);
+    counts.tenSeconds.count += 2;
+    counts.day.count += 2;
+    c.headers['X-MBX-ORDER-COUNT-10S'] = String(counts.tenSeconds.count);
+    c.headers['X-MBX-ORDER-COUNT-1D'] = String(counts.day.count);
+    return listJson(list, respType);
+  }
+
+  /** Cancelling a leg of an order list cancels the whole list; the answer is the leg's. */
   function cancelOrder(c: Ctx) {
     const a = signed(c, true);
     const m = marketOf(c.params);
@@ -1636,27 +2222,52 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
     const order =
       (ref.orderId === null ? venue.find(a.apiKey, m.symbol, null, ref.clientOrderId, true) : undefined) ??
       venue.find(a.apiKey, m.symbol, ref.orderId, ref.clientOrderId);
-    if (order === undefined) throw new ApiError(400, -2011, 'Unknown order sent.');
+    if (order === undefined) throw new ApiError(400, -2011, UNKNOWN_ORDER);
     const cancelId = c.params.get('newClientOrderId') || randomId(22);
-    const transactTime = venue.cancel(order, cancelId);
+    return cancelJson(order, cancelId, venue.cancel(order, cancelId));
+  }
+
+  /** An order list by `orderListId` and/or its client id (`listClientOrderId` or `origClientOrderId`). */
+  function listRef(p: Map<string, string>, clientIdName: string) {
+    const orderListId = optionalInt(p, 'orderListId');
+    const raw = p.get(clientIdName);
+    const listClientOrderId = raw === undefined || raw === '' ? null : raw;
+    if (orderListId === null && listClientOrderId === null)
+      throw new ApiError(
+        400,
+        -1102,
+        `Param '${clientIdName}' or 'orderListId' must be sent, but both were empty/null!`,
+      );
+    return { orderListId, listClientOrderId };
+  }
+
+  function cancelOrderList(c: Ctx) {
+    const a = signed(c, true);
+    const m = marketOf(c.params);
+    const ref = listRef(c.params, 'listClientOrderId');
+    const list =
+      (ref.orderListId === null ? venue.findList(a.apiKey, null, ref.listClientOrderId, true) : undefined) ??
+      venue.findList(a.apiKey, ref.orderListId, ref.listClientOrderId);
+    if (list === undefined || list.symbol !== m.symbol) throw new ApiError(400, -2011, UNKNOWN_ORDER);
+    const cancelId = c.params.get('newClientOrderId') || randomId(22);
+    const transactionTime = venue.cancelList(list, cancelId);
     return {
-      symbol: order.symbol,
-      origClientOrderId: order.clientOrderId,
-      orderId: order.orderId,
-      orderListId: -1,
-      clientOrderId: cancelId,
-      transactTime,
-      price: fmt(order.price),
-      origQty: fmt(order.origQty),
-      executedQty: fmt(order.executedQty),
-      origQuoteOrderQty: fmt(order.origQuoteQty),
-      cummulativeQuoteQty: fmt(order.cumQuote),
-      status: order.status,
-      timeInForce: order.timeInForce,
-      type: order.type,
-      side: order.side,
-      selfTradePreventionMode: order.stp,
+      ...listJson(list),
+      orderReports: list.legs.map((o) => cancelJson(o, cancelId, transactionTime)),
     };
+  }
+
+  function queryOrderList(c: Ctx) {
+    const a = signed(c, false);
+    const ref = listRef(c.params, 'origClientOrderId');
+    const list = venue.findList(a.apiKey, ref.orderListId, ref.listClientOrderId);
+    if (list === undefined) throw new ApiError(400, -2013, NO_SUCH_ORDER);
+    return listJson(list);
+  }
+
+  function openOrderLists(c: Ctx) {
+    const a = signed(c, false);
+    return venue.liveLists(a.apiKey).map((l) => listJson(l));
   }
 
   function queryOrder(c: Ctx) {
@@ -1664,7 +2275,7 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
     const m = marketOf(c.params);
     const ref = orderRef(c.params);
     const order = venue.find(a.apiKey, m.symbol, ref.orderId, ref.clientOrderId);
-    if (order === undefined) throw new ApiError(400, -2013, 'Order does not exist.');
+    if (order === undefined) throw new ApiError(400, -2013, NO_SUCH_ORDER);
     return queryOrderJson(order);
   }
 
@@ -1744,7 +2355,7 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
       symbol: t.symbol,
       id: t.id,
       orderId: t.orderId,
-      orderListId: -1,
+      orderListId: t.orderListId,
       price: fmt(t.price),
       qty: fmt(t.qty),
       quoteQty: fmt(t.quoteQty),
@@ -1783,9 +2394,9 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
         quoteAssetPrecision: 8,
         baseCommissionPrecision: 8,
         quoteCommissionPrecision: 8,
-        orderTypes: ['LIMIT', 'LIMIT_MAKER', 'MARKET'],
+        orderTypes: ['LIMIT', 'LIMIT_MAKER', 'MARKET', 'STOP_LOSS', 'STOP_LOSS_LIMIT'],
         icebergAllowed: false,
-        ocoAllowed: false,
+        ocoAllowed: true,
         otoAllowed: false,
         quoteOrderQtyMarketAllowed: true,
         allowTrailingStop: false,
@@ -1816,6 +2427,7 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
             avgPriceMins: 5,
           },
           { filterType: 'MAX_NUM_ORDERS', maxNumOrders: MAX_NUM_ORDERS },
+          { filterType: 'MAX_NUM_ORDER_LISTS', maxNumOrderLists: MAX_NUM_ORDER_LISTS },
         ],
         permissions: [],
         permissionSets: [['SPOT']],
@@ -1834,6 +2446,11 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
       askPrice: asks[0]?.[0] ?? ZERO,
       askQty: asks[0]?.[1] ?? ZERO,
     };
+  }
+
+  /** The last traded price (see `Venue.lastPrice`). */
+  function tickerPrice(m: Market) {
+    return { symbol: m.symbol, price: fmt(venue.lastPrice(m) ?? 0n) };
   }
 
   const routes = new Map<string, Route>([
@@ -1861,11 +2478,25 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
           present(c.params, 'symbol') ? bookTicker(marketOf(c.params)) : marketsOf(c.params).map(bookTicker),
       },
     ],
+    [
+      'GET /api/v3/ticker/price',
+      {
+        weight: (p) => (present(p, 'symbol') ? 2 : 4),
+        handle: (c) =>
+          present(c.params, 'symbol')
+            ? tickerPrice(marketOf(c.params))
+            : marketsOf(c.params).map(tickerPrice),
+      },
+    ],
     ['POST /api/v3/order', { weight: () => 1, handle: newOrder }],
     ['POST /api/v3/order/test', { weight: () => 1, handle: testOrder }],
     ['DELETE /api/v3/order', { weight: () => 1, handle: cancelOrder }],
     ['GET /api/v3/order', { weight: () => 4, handle: queryOrder }],
     ['GET /api/v3/openOrders', { weight: (p) => (present(p, 'symbol') ? 6 : 80), handle: openOrders }],
+    ['POST /api/v3/orderList/oco', { weight: () => 1, handle: newOrderList }],
+    ['DELETE /api/v3/orderList', { weight: () => 1, handle: cancelOrderList }],
+    ['GET /api/v3/orderList', { weight: () => 4, handle: queryOrderList }],
+    ['GET /api/v3/openOrderList', { weight: () => 6, handle: openOrderLists }],
     ['GET /api/v3/allOrders', { weight: () => 20, handle: allOrders }],
     ['GET /api/v3/account', { weight: () => 20, handle: account }],
     ['GET /api/v3/myTrades', { weight: (p) => (present(p, 'orderId') ? 5 : 20), handle: myTrades }],
@@ -1880,8 +2511,8 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
   ) {
     const ip = req.socket.remoteAddress ?? 'unknown';
     let after: 'drop-response' | 'timeout-1007' | null = null;
-    if (rec.method === 'POST' && rec.path === '/api/v3/order' && oneShot !== null) {
-      const mode = oneShot;
+    if (rec.method === 'POST' && oneShot !== null && rec.path === oneShot.path) {
+      const mode = oneShot.mode;
       oneShot = null;
       if (mode === 'drop-request') {
         finish(rec);
@@ -2025,14 +2656,20 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
           );
           break;
         }
+        case 'POST /sim/print':
+          sim.print(text('symbol'), text('price'));
+          break;
         case 'POST /sim/chaos': {
           const mode = text('mode');
           const ms = body.ms;
+          const path = body.path;
           if (!CHAOS_MODES.includes(mode as ChaosMode['mode'])) throw new Error(`Unknown chaos mode ${mode}`);
+          if (path !== undefined && !ORDER_PATHS.includes(path as OrderPath))
+            throw new Error(`path must be one of ${ORDER_PATHS.join(', ')}`);
           if (mode === 'blackhole') {
             if (typeof ms !== 'number' || !(ms >= 0)) throw new Error('blackhole needs ms >= 0');
             sim.chaos({ mode, ms });
-          } else sim.chaos({ mode } as ChaosMode);
+          } else sim.chaos({ mode, path } as ChaosMode);
           break;
         }
         case 'GET /sim/orders': {
@@ -2040,6 +2677,13 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
           out = clientOrderId
             ? sim.ordersByClientId(clientOrderId)
             : sim.orders(query.get('apiKey') ?? undefined);
+          break;
+        }
+        case 'GET /sim/orderLists': {
+          const listClientOrderId = query.get('listClientOrderId');
+          out = sim
+            .orderLists(query.get('apiKey') ?? undefined)
+            .filter((l) => !listClientOrderId || l.listClientOrderId === listClientOrderId);
           break;
         }
         case 'GET /sim/balances':
@@ -2352,7 +2996,7 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
       case 'drop-response':
       case 'timeout-1007':
       case 'error-503':
-        oneShot = c.mode;
+        oneShot = { mode: c.mode, path: c.path ?? '/api/v3/order' };
         return;
       case 'cut-user-streams':
         terminateApiConnections();
@@ -2410,11 +3054,14 @@ export async function startSim(o: SimOptions = {}): Promise<TestnetSim> {
     },
     setBook: (symbol, bids, asks) => venue.setBook(symbol, bids, asks),
     trade: (symbol, side, quantity, price) => venue.trade(symbol, side, quantity, price),
+    print: (symbol, price) => venue.print(symbol, price),
     chaos,
     orders: (apiKey) =>
       [...venue.orders.values()].filter((x) => apiKey === undefined || x.apiKey === apiKey).map(simOrder),
     ordersByClientId: (clientOrderId) =>
       [...venue.orders.values()].filter((x) => x.clientOrderId === clientOrderId).map(simOrder),
+    orderLists: (apiKey) =>
+      [...venue.lists.values()].filter((l) => apiKey === undefined || l.apiKey === apiKey).map(simOrderList),
     balances: (apiKey) => venue.balanceList(apiKey),
     violations: () => violationLog.map((v) => ({ ...v })),
     requests: () => requestLog.map((r) => ({ ...r })),

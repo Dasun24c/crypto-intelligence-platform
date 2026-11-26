@@ -903,6 +903,14 @@ function ConditionFields({
           Simulated: no real money.
         </p>
       );
+    case 'testnet_auto_order':
+      return (
+        <p className="text-sm text-fg-muted">
+          When your automatic trading on the test network places a buy, the buy fills or is not sent, its stop
+          or target sells, or it is left with no exit. Test funds on Binance&apos;s test exchange: no real
+          money.
+        </p>
+      );
   }
 }
 

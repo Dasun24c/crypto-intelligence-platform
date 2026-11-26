@@ -101,8 +101,51 @@ export const QueriedOrderSchema = z.object({
   side: z.string(),
   time: z.number(),
   updateTime: z.number(),
+  /** A stop leg's trigger price ("0.00000000" otherwise). */
+  stopPrice: Num.optional(),
+  /** The order list it belongs to, or -1 (ADR 028). */
+  orderListId: z.number().optional(),
 });
 export type QueriedOrder = z.infer<typeof QueriedOrderSchema>;
+
+/**
+ * An order list (an OCO), as `POST /api/v3/orderList/oco` and `DELETE /api/v3/orderList` answer it,
+ * and `GET /api/v3/orderList` (without the order reports).
+ */
+export const OrderListSchema = z.object({
+  orderListId: z.number(),
+  contingencyType: z.string(),
+  /** RESPONSE, EXEC_STARTED, UPDATED or ALL_DONE. */
+  listStatusType: z.string(),
+  /** EXECUTING, ALL_DONE or REJECT. */
+  listOrderStatus: z.string(),
+  listClientOrderId: z.string(),
+  transactionTime: z.number().optional(),
+  symbol: z.string(),
+  orders: z.array(z.object({ symbol: z.string(), orderId: z.number(), clientOrderId: z.string() })),
+  orderReports: z
+    .array(
+      z.object({
+        symbol: z.string(),
+        orderId: z.number(),
+        orderListId: z.number().optional(),
+        clientOrderId: z.string(),
+        /** In a cancel's answer: the half's own id (its `clientOrderId` is then the cancel's). */
+        origClientOrderId: z.string().optional(),
+        transactTime: z.number().optional(),
+        price: Num.optional(),
+        origQty: Num.optional(),
+        executedQty: Num.optional(),
+        cummulativeQuoteQty: Num.optional(),
+        status: z.string(),
+        type: z.string().optional(),
+        side: z.string().optional(),
+        stopPrice: Num.optional(),
+      }),
+    )
+    .optional(),
+});
+export type OrderList = z.infer<typeof OrderListSchema>;
 
 export const AccountSchema = z.object({
   canTrade: z.boolean(),
@@ -165,6 +208,24 @@ export interface OrderRequest {
   newOrderRespType: 'FULL';
 }
 
+/**
+ * An automatic buy's exit as it is sent (ADR 028): a sell order list whose target is a LIMIT_MAKER
+ * above the price and whose stop is a STOP_LOSS below it (a market sell once triggered).
+ */
+export interface OcoRequest {
+  symbol: string;
+  side: 'SELL';
+  quantity: string;
+  listClientOrderId: string;
+  aboveType: 'LIMIT_MAKER';
+  aboveClientOrderId: string;
+  abovePrice: string;
+  belowType: 'STOP_LOSS';
+  belowClientOrderId: string;
+  belowStopPrice: string;
+  newOrderRespType: 'RESULT';
+}
+
 /** Request weights (the venue's documented costs). */
 export const WEIGHT = {
   time: 1,
@@ -172,6 +233,9 @@ export const WEIGHT = {
   order: 1,
   cancel: 1,
   query: 4,
+  orderList: 1,
+  cancelList: 1,
+  queryList: 4,
   openOrders: 6,
   account: 20,
   myTrades: 5,
@@ -266,6 +330,51 @@ export class BinanceRest {
       { weight: WEIGHT.cancel, signed: keys, account },
     );
     return CancelResponseSchema.parse(body);
+  }
+
+  /** A new order list: an automatic buy's exit (ADR 028). */
+  async placeOrderList(
+    keys: UserKeys,
+    account: string,
+    r: OcoRequest,
+    o: { prepaid?: boolean } = {},
+  ): Promise<OrderList> {
+    const params: Params = { ...r };
+    const body = await this.request('POST', '/api/v3/orderList/oco', params, {
+      weight: WEIGHT.orderList,
+      signed: keys,
+      account,
+      order: true,
+      prepaid: o.prepaid,
+    });
+    return OrderListSchema.parse(body);
+  }
+
+  /** Cancels both halves of an order list. */
+  async cancelOrderList(
+    keys: UserKeys,
+    account: string,
+    symbol: string,
+    listClientOrderId: string,
+  ): Promise<OrderList> {
+    const body = await this.request(
+      'DELETE',
+      '/api/v3/orderList',
+      { symbol, listClientOrderId },
+      { weight: WEIGHT.cancelList, signed: keys, account },
+    );
+    return OrderListSchema.parse(body);
+  }
+
+  /** An order list by its client id (no order reports: ask for each half with `getOrder`). */
+  async getOrderList(keys: UserKeys, account: string, listClientOrderId: string): Promise<OrderList> {
+    const body = await this.request(
+      'GET',
+      '/api/v3/orderList',
+      { origClientOrderId: listClientOrderId },
+      { weight: WEIGHT.queryList, signed: keys, account },
+    );
+    return OrderListSchema.parse(body);
   }
 
   async getOrder(
@@ -382,6 +491,26 @@ export function classify(
   if (code === -2013 || code === -2011) return new VenueError('not_found', status, code, msg);
   if (code === -1003 || code === -1015) return new VenueError('rate_limited', status, code, msg, wait);
   return new VenueError('rejected', status, code, msg);
+}
+
+/** The venue's words when it refused an exit because its price has already passed the stop or the target. */
+const LEVEL_PASSED = [
+  'The relationship of the prices for the orders is not correct.',
+  'Order would trigger immediately.',
+  'Order would immediately match and take.',
+];
+
+/**
+ * The venue refused an order list (`-2010`) because a level has already passed: the target is at or
+ * below the price, or the stop at or above it. The exit is then a market sell (ADR 028).
+ */
+export function levelPassed(err: unknown): boolean {
+  return (
+    err instanceof VenueError &&
+    err.kind === 'rejected' &&
+    err.code === -2010 &&
+    LEVEL_PASSED.some((m) => err.venueMessage.startsWith(m.slice(0, -1)))
+  );
 }
 
 /** A pair's rules from `exchangeInfo`: the steps and the minimum value the platform checks first. */

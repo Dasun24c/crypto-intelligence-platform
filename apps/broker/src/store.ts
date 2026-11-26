@@ -81,6 +81,11 @@ export interface AutoWrites {
   pauses: AutoPause[];
   /** Its digest lines, journalled beside the fills'. */
   lines: string[];
+  /**
+   * Placed decisions whose user has the test-network copy on (ADR 028): each is stored `pending`,
+   * with the live market's best ask it was decided on, in the same transaction as the practice buy.
+   */
+  testnet?: ReadonlyMap<string, string>;
 }
 
 const num = (v: string | null | undefined) => dec(v ?? '0').toString();
@@ -285,6 +290,17 @@ export class BrokerStore {
   }
 
   // ----- automatic trading (Phase 16) -----
+
+  /** Each strategy's test-network copy switch (ADR 028), by strategy id. */
+  async testnetSwitches(): Promise<Map<string, boolean>> {
+    // Only Binance rules copy: the test network has only Binance's pairs, so a switch left on after
+    // the rules moved to another account copies nothing.
+    const rows = await this.db
+      .selectFrom('trading.strategies')
+      .select(['id', 'testnet_enabled', sql<string | null>`rules->>'venue'`.as('venue')])
+      .execute();
+    return new Map(rows.map((r) => [r.id, r.testnet_enabled && r.venue === 'binance']));
+  }
 
   /** A user's strategy, with their account on its venue: a `strategy` command reads it again. */
   async strategyFor(userId: string): Promise<AutoStrategy | null> {
@@ -589,6 +605,8 @@ export class BrokerStore {
               order_id: d.orderId,
               strategy_version: d.strategyVersion,
               decided_at: new Date(d.decidedAt),
+              testnet_state: a.auto?.testnet?.has(d.id) ? ('pending' as const) : null,
+              testnet_live_price: a.auto?.testnet?.get(d.id) ?? null,
             })),
           )
           .onConflict((oc) => oc.column('id').doNothing())

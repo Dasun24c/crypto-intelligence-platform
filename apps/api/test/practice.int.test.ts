@@ -3,6 +3,8 @@ import { Redis } from 'ioredis';
 import { io, type Socket } from 'socket.io-client';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import {
+  AUTO_TESTNET_UNAVAILABLE_TEXT,
+  type AutoTestnetUnavailable,
   DEFAULT_AUTO_RULES,
   DEFAULT_PRACTICE_SETTINGS,
   type Envelope,
@@ -10,11 +12,14 @@ import {
   type PracticeAccount,
   type PracticeOrder,
   type PracticeSettings,
+  type PracticeStrategy,
   type SubscribeAck,
+  TESTNET_STATUS_KEY,
   WS_NAMESPACE,
   WS_PATH,
 } from '@cip/contracts';
 import { PRACTICE_COMMANDS_STREAM } from '@cip/contracts/practice-commands';
+import { TESTNET_COMMANDS_STREAM } from '@cip/contracts/testnet-commands';
 import { createDb } from '@cip/db';
 import { call, createUser, type Harness, startApi, type TestUser, tokenFor } from './harness.ts';
 
@@ -693,6 +698,7 @@ describe('automatic practice trading (ADR 022, Phase 16)', () => {
       pausedUntil: null,
       updatedAt: null,
       today: { orders: 0, result: '0', asset: 'USDT' },
+      testnet: { enabled: false, available: false, unavailableReason: 'automatic_off' },
     });
     expect(await strategyOf(carol.id)).toBeUndefined();
 
@@ -816,8 +822,8 @@ describe('automatic practice trading (ADR 022, Phase 16)', () => {
     expect((await audit(row!.id)).map((a) => [a.action, a.details])).toEqual([
       ['practice_auto.switched_on', { version: 1, rules: DEFAULT_AUTO_RULES }],
       ['practice_auto.switched_off', { version: 2 }],
-      ['practice_auto.stopped', { version: 3, liveOrders: 1 }],
-      ['practice_auto.stopped', { version: 4, liveOrders: 0 }],
+      ['practice_auto.stopped', { version: 3, liveOrders: 1, testnetOrders: 0 }],
+      ['practice_auto.stopped', { version: 4, liveOrders: 0, testnetOrders: 0 }],
     ]);
   });
 
@@ -1019,6 +1025,309 @@ describe('automatic practice trading (ADR 022, Phase 16)', () => {
   });
 });
 
+describe('automatic trading on the test network (ADR 028, Phase 17)', () => {
+  const strategyOf = (userId: string) =>
+    owner
+      .selectFrom('trading.strategies')
+      .selectAll()
+      .where('user_id', '=', userId)
+      .executeTakeFirstOrThrow();
+  /** What the broker reports of the test network. */
+  const venue = (state: 'off' | 'connected') =>
+    redis.set(
+      TESTNET_STATUS_KEY,
+      JSON.stringify({
+        state,
+        site: null,
+        standIn: true,
+        pairs: ['BTCUSDT'],
+        weightUsed: null,
+        weightLimit: null,
+        lastError: null,
+        at: Date.now(),
+      }),
+    );
+  /** The user's test-network key, as the api and the broker leave it. */
+  const testnetKey = (userId: string, status: 'registered' | 'verified') =>
+    owner
+      .insertInto('trading.testnet_keys')
+      .values({
+        user_id: userId,
+        key_id: randomUUID(),
+        public_key: 'public',
+        private_key_sealed: Buffer.from('sealed'),
+        api_key_sealed: Buffer.from('sealed'),
+        api_key_fingerprint: 'sha256:000000000000',
+        status,
+        can_trade: status === 'verified' ? true : null,
+        verified_at: status === 'verified' ? new Date() : null,
+      })
+      .onConflict((oc) => oc.column('user_id').doUpdateSet({ status }))
+      .execute();
+  const testnetCommands = async (): Promise<Record<string, string>[]> =>
+    (await redis.xrange(TESTNET_COMMANDS_STREAM, '-', '+')).map(([, f]) => {
+      const o: Record<string, string> = {};
+      for (let i = 0; i + 1 < f.length; i += 2) o[f[i]!] = f[i + 1]!;
+      return o;
+    });
+  /**
+   * What the broker stores for an automatic buy's copy (ADR 028): the decision marked pending, the
+   * test-network buy, then the decision marked sent with it.
+   */
+  async function automaticTestnetBuy(userId: string, decidedAt = new Date(h.clock.now)) {
+    const strategy = await strategyOf(userId);
+    const decisionId = randomUUID();
+    const orderId = randomUUID();
+    const setupId = randomUUID();
+    await owner
+      .insertInto('trading.auto_decisions')
+      .values({
+        id: decisionId,
+        strategy_id: strategy.id,
+        user_id: userId,
+        setup_id: setupId,
+        run_id: randomUUID(),
+        instrument_id: BTC,
+        pattern: 'htf_order_block',
+        outcome: 'placed',
+        reason: null,
+        order_id: null,
+        strategy_version: strategy.version,
+        decided_at: decidedAt,
+        testnet_state: 'pending',
+        testnet_live_price: '100.01',
+      })
+      .execute();
+    await owner
+      .insertInto('trading.testnet_orders')
+      .values({
+        id: orderId,
+        user_id: userId,
+        key_id: randomUUID(),
+        client_order_id: orderId,
+        symbol: 'BTCUSDT',
+        side: 'buy',
+        type: 'limit',
+        quantity: '0.1',
+        limit_price: '99',
+        status: 'open',
+        venue_order_id: '7001',
+        venue_status: 'NEW',
+        sent_at: decidedAt,
+        source: 'auto',
+        setup_id: setupId,
+        decision_id: decisionId,
+        role: 'entry',
+      })
+      .execute();
+    await owner
+      .updateTable('trading.auto_decisions')
+      .set({
+        testnet_state: 'sent',
+        testnet_order_id: orderId,
+        price_gap_pct: '0.0123',
+        testnet_decided_at: decidedAt,
+      })
+      .where('id', '=', decisionId)
+      .execute();
+    return { decisionId, orderId };
+  }
+
+  afterAll(() => redis.del(TESTNET_STATUS_KEY));
+
+  it('switches the copy on only while it can work, confirming the rules read, and off again, audited (17.1)', async () => {
+    await redis.del(TESTNET_STATUS_KEY);
+    const frank = await createUser(h, 'viewer');
+    const token = await tokenFor(h, frank);
+    const refused = async (version: number, reason: AutoTestnetUnavailable) => {
+      const r = await api('POST', '/practice/automatic/testnet/on', token, { version });
+      expect(r.status, JSON.stringify(r.body)).toBe(422);
+      expect(r.body).toMatchObject({
+        code: 'ORDER_REFUSED',
+        reason,
+        detail: AUTO_TESTNET_UNAVAILABLE_TEXT[reason],
+      });
+      expect((await api('GET', '/practice/automatic', token)).body.testnet).toMatchObject({
+        available: false,
+        unavailableReason: reason,
+      });
+    };
+    // Nothing saved yet: automatic practice trading is off.
+    await refused(0, 'automatic_off');
+    expect((await api('POST', '/practice/automatic/on', token, { version: 0 })).status).toBe(200);
+    // Read before that change: refused, whatever else holds.
+    expect((await api('POST', '/practice/automatic/testnet/on', token, { version: 0 })).status).toBe(409);
+    await refused(1, 'no_key');
+    await testnetKey(frank.id, 'registered');
+    await refused(1, 'no_key');
+    await testnetKey(frank.id, 'verified');
+    // The broker has said nothing of the test network (as GET /testnet reads it): it is off here.
+    await refused(1, 'test_network_off');
+    await venue('off');
+    await refused(1, 'test_network_off');
+    await venue('connected');
+    expect((await api('GET', '/practice/automatic', token)).body.testnet).toEqual({
+      enabled: false,
+      available: true,
+      unavailableReason: null,
+    });
+    // The refusals wrote nothing and told the broker nothing.
+    expect(await strategyOf(frank.id)).toMatchObject({ version: 1, testnet_enabled: false });
+    const before = await redis.xlen(PRACTICE_COMMANDS_STREAM);
+
+    const on = await api('POST', '/practice/automatic/testnet/on', token, { version: 1 });
+    expect(on.status).toBe(200);
+    expect(on.body as PracticeStrategy).toMatchObject({
+      enabled: true,
+      version: 2,
+      testnet: { enabled: true, available: true, unavailableReason: null },
+    });
+    expect(await redis.xlen(PRACTICE_COMMANDS_STREAM)).toBe(before + 1);
+    expect(await lastCommand()).toEqual({ type: 'strategy', user: frank.id });
+    expect(await strategyOf(frank.id)).toMatchObject({
+      testnet_enabled: true,
+      version: 2,
+      updated_by: frank.id,
+    });
+    // Each user switches only their own copy.
+    expect((await api('POST', '/practice/automatic/testnet/off', bobToken)).status).toBe(200);
+    expect(await strategyOf(frank.id)).toMatchObject({ testnet_enabled: true, version: 2 });
+
+    // Rules on the Coinbase account: the switch stays as it was, but the copy cannot work.
+    const coinbase = await api('PUT', '/practice/automatic', token, {
+      version: 2,
+      rules: { ...DEFAULT_AUTO_RULES, venue: 'coinbase' },
+    });
+    expect(coinbase.body.testnet).toEqual({
+      enabled: true,
+      available: false,
+      unavailableReason: 'not_binance',
+    });
+    await refused(3, 'not_binance');
+    await api('PUT', '/practice/automatic', token, { version: 3, rules: DEFAULT_AUTO_RULES });
+    // Automatic practice trading off: nothing to copy, until it is on again.
+    const practiceOff = await api('POST', '/practice/automatic/off', token);
+    expect(practiceOff.body.testnet).toEqual({
+      enabled: true,
+      available: false,
+      unavailableReason: 'automatic_off',
+    });
+
+    const off = await api('POST', '/practice/automatic/testnet/off', token);
+    expect(off.status).toBe(200);
+    expect(off.body).toMatchObject({ enabled: false, version: 6, testnet: { enabled: false } });
+    expect(await lastCommand()).toEqual({ type: 'strategy', user: frank.id });
+    // Already off: always allowed, nothing changes, and the broker is not told again.
+    const n = await redis.xlen(PRACTICE_COMMANDS_STREAM);
+    const again = await api('POST', '/practice/automatic/testnet/off', token);
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ version: 6, testnet: { enabled: false } });
+    expect(await redis.xlen(PRACTICE_COMMANDS_STREAM)).toBe(n);
+
+    const row = await strategyOf(frank.id);
+    expect(row).toMatchObject({ testnet_enabled: false, version: 6 });
+    const entries = await audit(row.id);
+    expect(entries.map((a) => [a.action, a.actor_user_id, a.target_type])).toEqual([
+      ['practice_auto.switched_on', frank.id, 'practice_strategy'],
+      ['practice_auto.testnet_on', frank.id, 'practice_strategy'],
+      ['practice_auto.rules_changed', frank.id, 'practice_strategy'],
+      ['practice_auto.rules_changed', frank.id, 'practice_strategy'],
+      ['practice_auto.switched_off', frank.id, 'practice_strategy'],
+      ['practice_auto.testnet_off', frank.id, 'practice_strategy'],
+    ]);
+    expect(entries[1]!.details).toEqual({ version: 2, rules: DEFAULT_AUTO_RULES });
+    expect(entries[5]!.details).toEqual({ version: 6 });
+    // Switching on always names the version read.
+    expect((await api('POST', '/practice/automatic/testnet/on', token, {})).status).toBe(400);
+  });
+
+  it('the stop button switches both off and has the desk cancel the automatic test-network orders (17.6)', async () => {
+    await venue('connected');
+    const gina = await createUser(h, 'analyst');
+    const token = await tokenFor(h, gina);
+    expect((await api('POST', '/practice/automatic/on', token, { version: 0 })).status).toBe(200);
+    await testnetKey(gina.id, 'verified');
+    expect((await api('POST', '/practice/automatic/testnet/on', token, { version: 1 })).status).toBe(200);
+    const { orderId } = await automaticTestnetBuy(gina.id);
+    const before = (await testnetCommands()).length;
+
+    // Its automatic test-network buy is still open: 202 until the desk has cancelled it.
+    const pending = await api('POST', '/practice/automatic/stop', token);
+    expect(pending.status).toBe(202);
+    expect(pending.body).toMatchObject({
+      enabled: false,
+      version: 3,
+      testnet: { enabled: false, available: false, unavailableReason: 'automatic_off' },
+    });
+    expect(await lastCommand()).toEqual({ type: 'stop_auto', user: gina.id });
+    expect((await testnetCommands()).slice(before)).toEqual([{ type: 'stop_auto', user: gina.id }]);
+    expect(await strategyOf(gina.id)).toMatchObject({ enabled: false, testnet_enabled: false });
+
+    await owner
+      .updateTable('trading.testnet_orders')
+      .set({ status: 'cancelled' })
+      .where('id', '=', orderId)
+      .execute();
+    expect((await api('POST', '/practice/automatic/stop', token)).status).toBe(200);
+    const row = await strategyOf(gina.id);
+    expect(
+      (await audit(row.id)).filter((a) => a.action === 'practice_auto.stopped').map((a) => a.details),
+    ).toEqual([
+      { version: 3, liveOrders: 0, testnetOrders: 1 },
+      { version: 4, liveOrders: 0, testnetOrders: 0 },
+    ]);
+  });
+
+  it('shows in the decision log whether each automatic buy went to the test network, or why not (17.1)', async () => {
+    const hana = await createUser(h, 'viewer');
+    const token = await tokenFor(h, hana);
+    await api('POST', '/practice/automatic/on', token, { version: 0 });
+    const strategy = await strategyOf(hana.id);
+    const at = (minute: number) => new Date(Date.UTC(2026, 10, 22, 8, minute));
+    const decision = (minute: number, extra: Record<string, unknown>) => ({
+      id: randomUUID(),
+      strategy_id: strategy.id,
+      user_id: hana.id,
+      setup_id: randomUUID(),
+      run_id: randomUUID(),
+      instrument_id: BTC,
+      pattern: 'htf_order_block',
+      outcome: 'placed' as const,
+      reason: null,
+      order_id: null,
+      strategy_version: 1,
+      decided_at: at(minute),
+      ...extra,
+    });
+    await owner
+      .insertInto('trading.auto_decisions')
+      .values([
+        decision(1, { outcome: 'skipped', reason: 'score' }),
+        // Placed while the copy was off.
+        decision(2, {}),
+        decision(3, { testnet_state: 'pending', testnet_live_price: '100.01' }),
+        decision(5, {
+          testnet_state: 'not_sent',
+          testnet_reason: 'price_gap',
+          testnet_live_price: '100.01',
+          price_gap_pct: '1.2500',
+          testnet_decided_at: at(5),
+        }),
+      ])
+      .execute();
+    const sent = await automaticTestnetBuy(hana.id, at(4));
+    const page = await api('GET', '/practice/automatic/decisions?limit=10', token);
+    expect(page.status).toBe(200);
+    expect((page.body as { items: { testnet: unknown }[] }).items.map((d) => d.testnet)).toEqual([
+      { state: 'not_sent', reason: 'price_gap', orderId: null, priceGapPct: '1.25' },
+      { state: 'sent', reason: null, orderId: sent.orderId, priceGapPct: '0.0123' },
+      { state: 'pending', reason: null, orderId: null, priceGapPct: null },
+      null,
+      null,
+    ]);
+  });
+});
+
 describe('the audit trail (criterion 14.8)', () => {
   it('records every practice action, and the hash chain verifies', async () => {
     const actions = await owner
@@ -1033,6 +1342,8 @@ describe('the audit trail (criterion 14.8)', () => {
       'practice_auto.stopped',
       'practice_auto.switched_off',
       'practice_auto.switched_on',
+      'practice_auto.testnet_off',
+      'practice_auto.testnet_on',
       'practice_order.cancel_requested',
       'practice_order.placed',
       'practice_order.refused',

@@ -12,6 +12,7 @@ import { Redis } from 'ioredis';
 import { sql } from 'kysely';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import {
+  DEFAULT_AUTO_RULES,
   DEFAULT_TESTNET_LIMITS,
   TESTNET_PAIRS_KEY,
   TESTNET_STATUS_KEY,
@@ -36,6 +37,7 @@ let h: Harness;
 const redis = new Redis(inject('redisUrl'));
 const owner = createDb({ connectionString: inject('dbOwnerUrl'), max: 2 });
 const apiRole = createDb({ connectionString: inject('dbRoleUrls').svc_api, max: 2 });
+const brokerRole = createDb({ connectionString: inject('dbRoleUrls').svc_broker, max: 2 });
 let alice: TestUser;
 let bob: TestUser;
 let aliceToken: string;
@@ -136,6 +138,7 @@ afterAll(async () => {
   redis.disconnect();
   await owner.destroy();
   await apiRole.destroy();
+  await brokerRole.destroy();
 });
 
 describe('test-network keys (TRD-13, criterion 15.3)', () => {
@@ -508,6 +511,353 @@ describe('admin: limits and the kill switch (TRD-16)', () => {
       .execute();
     expect(audit.map((a) => (a.details as { on: boolean }).on)).toEqual([true, false]);
     expect((await verifyAuditChain(owner)).ok).toBe(true);
+  });
+});
+
+describe('automatic orders and their exits (ADR 028, Phase 17)', () => {
+  const BTC = '019a6f00-0000-7000-8000-000000000001';
+
+  /** The user's automatic trading with its copy on the test network switched on. */
+  async function strategyWithCopy(userId: string): Promise<string> {
+    await owner
+      .insertInto('trading.strategies')
+      .values({
+        id: randomUUID(),
+        user_id: userId,
+        enabled: true,
+        rules: DEFAULT_AUTO_RULES,
+        version: 2,
+        testnet_enabled: true,
+        updated_by: userId,
+      })
+      .onConflict((oc) => oc.column('user_id').doNothing())
+      .execute();
+    const row = await owner
+      .selectFrom('trading.strategies')
+      .select('id')
+      .where('user_id', '=', userId)
+      .executeTakeFirstOrThrow();
+    return row.id;
+  }
+
+  /** A placed practice decision whose copy the test-network desk is about to take up. */
+  async function pendingDecision(userId: string): Promise<{ decisionId: string; setupId: string }> {
+    const decisionId = randomUUID();
+    const setupId = randomUUID();
+    await owner
+      .insertInto('trading.auto_decisions')
+      .values({
+        id: decisionId,
+        strategy_id: await strategyWithCopy(userId),
+        user_id: userId,
+        setup_id: setupId,
+        run_id: randomUUID(),
+        instrument_id: BTC,
+        pattern: 'htf_order_block',
+        outcome: 'placed',
+        reason: null,
+        order_id: null,
+        strategy_version: 2,
+        decided_at: new Date(),
+        testnet_state: 'pending',
+        testnet_live_price: '59210',
+      })
+      .execute();
+    return { decisionId, setupId };
+  }
+
+  /**
+   * What the broker stores for an automatic trade (ADR 028): the buy, filled; then its exit, an
+   * order list held by the venue with its stop and target legs; or the reason it has none.
+   */
+  async function automaticTrade(userId: string, opts: { noExit?: 'too_small' } = {}) {
+    const { decisionId, setupId } = await pendingDecision(userId);
+    const entryId = randomUUID();
+    const listId = randomUUID();
+    const keyId = randomUUID();
+    const auto = {
+      user_id: userId,
+      key_id: keyId,
+      symbol: 'BTCUSDT',
+      source: 'auto' as const,
+      setup_id: setupId,
+      decision_id: decisionId,
+    };
+    await owner
+      .insertInto('trading.testnet_orders')
+      .values({
+        ...auto,
+        id: entryId,
+        client_order_id: entryId,
+        side: 'buy',
+        type: 'limit',
+        quantity: '0.00016',
+        limit_price: '59200',
+        value_estimate: '9.472',
+        status: 'filled',
+        executed_quantity: '0.00016',
+        cumulative_quote: '9.472',
+        venue_order_id: '7001',
+        venue_status: 'FILLED',
+        sent_at: new Date(),
+        role: 'entry',
+        exit_note: opts.noExit ?? null,
+      })
+      .execute();
+    await owner
+      .updateTable('trading.auto_decisions')
+      .set({
+        testnet_state: 'sent',
+        testnet_order_id: entryId,
+        price_gap_pct: '0.0169',
+        testnet_decided_at: new Date(),
+      })
+      .where('id', '=', decisionId)
+      .execute();
+    if (opts.noExit) return { decisionId, setupId, entryId, listId: null };
+    await owner
+      .insertInto('trading.testnet_order_lists')
+      .values({
+        id: listId,
+        user_id: userId,
+        key_id: keyId,
+        entry_order_id: entryId,
+        symbol: 'BTCUSDT',
+        quantity: '0.00015',
+        stop_price: '58000',
+        target_price: '61000',
+        status: 'open',
+        venue_order_list_id: '9001',
+        list_status: 'EXECUTING',
+        sent_at: new Date(),
+      })
+      .execute();
+    const leg = {
+      ...auto,
+      side: 'sell' as const,
+      quantity: '0.00015',
+      status: 'open' as const,
+      order_list_id: listId,
+    };
+    const stopId = randomUUID();
+    const targetId = randomUUID();
+    await owner
+      .insertInto('trading.testnet_orders')
+      .values([
+        {
+          ...leg,
+          id: stopId,
+          client_order_id: stopId,
+          type: 'stop_loss',
+          stop_price: '58000',
+          role: 'exit_stop',
+        },
+        {
+          ...leg,
+          id: targetId,
+          client_order_id: targetId,
+          type: 'limit_maker',
+          limit_price: '61000',
+          role: 'exit_target',
+        },
+      ])
+      .execute();
+    return { decisionId, setupId, entryId, listId };
+  }
+
+  it('lists an automatic buy with its exit and its legs, and counts the exit as one open order', async () => {
+    const ivy = await createUser(h, 'viewer');
+    const ivyToken = await tokenFor(h, ivy);
+    await api('POST', '/testnet/key', ivyToken, {});
+    await owner
+      .updateTable('trading.testnet_keys')
+      .set({ status: 'verified', api_key_sealed: Buffer.from('x'), api_key_fingerprint: 'sha256:0' })
+      .where('user_id', '=', ivy.id)
+      .execute();
+    const trade = await automaticTrade(ivy.id);
+    const small = await automaticTrade(ivy.id, { noExit: 'too_small' });
+
+    const page = await api<{ items: TestnetOrder[] }>('GET', '/testnet/orders?status=all', ivyToken);
+    expect(page.status).toBe(200);
+    const buy = page.body.items.find((o) => o.id === trade.entryId);
+    expect(buy).toMatchObject({
+      source: 'auto',
+      role: 'entry',
+      side: 'buy',
+      status: 'filled',
+      setupId: trade.setupId,
+      decisionId: trade.decisionId,
+      orderListId: null,
+      stopPrice: null,
+      noExit: null,
+      exit: {
+        listId: trade.listId,
+        status: 'open',
+        quantity: '0.00015',
+        stopPrice: '58000',
+        targetPrice: '61000',
+        soldBy: null,
+        venueError: null,
+      },
+    });
+    const legs = page.body.items.filter((o) => o.orderListId === trade.listId);
+    expect(
+      legs.map((o) => [o.role, o.type, o.side, o.source, o.stopPrice, o.limitPrice, o.exit]).sort(),
+    ).toEqual([
+      ['exit_stop', 'stop_loss', 'sell', 'auto', '58000', null, null],
+      ['exit_target', 'limit_maker', 'sell', 'auto', null, '61000', null],
+    ]);
+    expect(page.body.items.find((o) => o.id === small.entryId)).toMatchObject({
+      exit: null,
+      noExit: 'too_small',
+    });
+    // One order, and the open ones (the legs), with the same exit.
+    const one = await api<TestnetOrder>('GET', `/testnet/orders/${trade.entryId}`, ivyToken);
+    expect(one.body).toEqual(buy);
+    const open = await api<{ items: TestnetOrder[] }>('GET', '/testnet/orders?status=open', ivyToken);
+    expect(open.body.items.map((o) => o.role).sort()).toEqual(['exit_stop', 'exit_target']);
+    // An exit is cancelled only by "Stop automatic trading" or the kill switch, never a half by hand.
+    const half = await api<{ title: string }>(
+      'POST',
+      `/testnet/orders/${open.body.items[0]!.id}/cancel`,
+      ivyToken,
+    );
+    expect(half.status).toBe(409);
+    // Nobody else sees them.
+    expect((await api('GET', `/testnet/orders/${trade.entryId}`, bobToken)).status).toBe(404);
+
+    // The exit's two legs are one open order: four more fit under the limit of five.
+    expect((await api('GET', '/testnet/account', ivyToken)).body.openOrders).toBe(1);
+    // The key is not removed from under a live exit.
+    expect((await api('DELETE', '/testnet/key', ivyToken)).status).toBe(409);
+    for (let i = 1; i < DEFAULT_TESTNET_LIMITS.maxOpenOrders; i++)
+      expect((await api('POST', '/testnet/orders', ivyToken, order())).status).toBe(201);
+    expect((await api('POST', '/testnet/orders', ivyToken, order())).body.reason).toBe(
+      'too_many_open_orders',
+    );
+    expect((await api('GET', '/testnet/account', ivyToken)).body.openOrders).toBe(5);
+
+    // The rule test (criterion 8.6) lists what a testnet_auto_order rule would have raised: each
+    // buy placed and filled, the exit missing, and a buy that was not sent; manual orders raise nothing.
+    const { decisionId } = await pendingDecision(ivy.id);
+    await owner
+      .updateTable('trading.auto_decisions')
+      .set({ testnet_state: 'not_sent', testnet_reason: 'kill_switch', testnet_decided_at: new Date() })
+      .where('id', '=', decisionId)
+      .execute();
+    const rule = await api('POST', '/alerts/rules', ivyToken, {
+      name: 'Automatic test-network trades',
+      condition: { kind: 'testnet_auto_order' },
+      cooldownSec: 0,
+    });
+    expect(rule.status).toBe(201);
+    const dry = await api('POST', `/alerts/rules/${rule.body.id}/test?hours=24`, ivyToken);
+    expect(dry.status).toBe(200);
+    expect(dry.body.wouldHaveFired.map((m: { title: string }) => m.title).sort()).toEqual([
+      'BTC · Binance BTC/USDT: automatic buy not sent to the test network',
+      'BTC · Binance BTC/USDT: automatic test-network buy filled',
+      'BTC · Binance BTC/USDT: automatic test-network buy filled',
+      'BTC · Binance BTC/USDT: automatic test-network buy has no exit',
+      'BTC · Binance BTC/USDT: automatic test-network buy placed',
+      'BTC · Binance BTC/USDT: automatic test-network buy placed',
+    ]);
+    expect(
+      dry.body.wouldHaveFired.find(
+        (m: { sourceRefs: { event: string } }) => m.sourceRefs.event === 'not_sent',
+      ).body,
+    ).toBe(
+      'Not sent to the test network: an admin has stopped test-network orders (kill switch). Your automatic practice buy is on the practice account only. Test network: test funds, no real money.',
+    );
+    // Bob's rule of the same kind sees none of Ivy's trades.
+    const bobs = await api('POST', '/alerts/rules', bobToken, {
+      name: 'Automatic test-network trades',
+      condition: { kind: 'testnet_auto_order' },
+      cooldownSec: 0,
+    });
+    expect(
+      (await api('POST', `/alerts/rules/${bobs.body.id}/test?hours=24`, bobToken)).body.wouldHaveFired,
+    ).toEqual([]);
+  });
+
+  it('lets only the broker store automatic orders: the api’s database role cannot, nor can a request', async () => {
+    const { decisionId, setupId } = await pendingDecision(alice.id);
+    const row = (o: Record<string, unknown> = {}) => {
+      const id = randomUUID();
+      return {
+        id,
+        user_id: alice.id,
+        key_id: randomUUID(),
+        client_order_id: id,
+        symbol: 'BTCUSDT',
+        side: 'buy' as const,
+        type: 'limit' as const,
+        quantity: '0.00016',
+        limit_price: '59200',
+        status: 'new' as const,
+        source: 'auto' as const,
+        setup_id: setupId,
+        decision_id: decisionId,
+        role: 'entry' as const,
+        ...o,
+      };
+    };
+    // An automatic buy, or a sell posing as an automatic exit's market sell: refused by the policy.
+    await expect(apiRole.insertInto('trading.testnet_orders').values(row()).execute()).rejects.toThrow(
+      /row-level security/,
+    );
+    await expect(
+      apiRole
+        .insertInto('trading.testnet_orders')
+        .values(row({ side: 'sell', type: 'market', limit_price: null, role: 'exit_market' }))
+        .execute(),
+    ).rejects.toThrow(/row-level security/);
+    await expect(
+      apiRole
+        .insertInto('trading.testnet_orders')
+        .values(
+          row({
+            source: 'manual',
+            setup_id: null,
+            decision_id: null,
+            side: 'sell',
+            type: 'market',
+            limit_price: null,
+            role: 'exit_market',
+          }),
+        )
+        .execute(),
+    ).rejects.toThrow(/row-level security/);
+    // The same buy is the broker's to store, for a user whose copy is switched on.
+    const brokers = row();
+    await brokerRole.insertInto('trading.testnet_orders').values(brokers).execute();
+
+    // A request cannot ask for one, nor reach one by its key.
+    const asked = await api('POST', '/testnet/orders', aliceToken, { ...order(), source: 'auto' });
+    expect(asked.status).toBe(400);
+    const sameKey = await api('POST', '/testnet/orders', aliceToken, {
+      clientOrderId: brokers.client_order_id,
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      type: 'limit',
+      quantity: '0.00016',
+      limitPrice: '59200',
+    });
+    expect(sameKey.status).toBe(409);
+    const stored = await owner
+      .selectFrom('trading.testnet_orders')
+      .select(['source', 'role'])
+      .where('user_id', '=', alice.id)
+      .where('source', '=', 'auto')
+      .execute();
+    expect(stored).toEqual([{ source: 'auto', role: 'entry' }]);
+    // Every order a request stored is a manual buy or sell.
+    const manual = await owner
+      .selectFrom('trading.testnet_orders')
+      .select(['source', 'role'])
+      .where('user_id', '=', alice.id)
+      .where('source', '<>', 'auto')
+      .execute();
+    expect(manual.every((o) => o.source === 'manual' && o.role === 'entry')).toBe(true);
   });
 });
 

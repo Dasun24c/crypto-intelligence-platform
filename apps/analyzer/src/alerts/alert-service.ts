@@ -79,8 +79,8 @@ export class RedisCooldown implements CooldownGate {
  * - The instruments this instance holds: their published analysis (from the actors) and their price
  *   (the `ticker:{id}` key, once a second).
  * - With `lease:analyzer:alerts`: `md:events` (feed health, gaps, large trades, walls),
- *   `practice:events` (practice fills, for their owners' rules), the stored PAXG spread, the economic
- *   calendar and the gold-market sessions.
+ *   `practice:events` (practice fills, automatic trading and its test-network copy, for their owners'
+ *   rules), the stored PAXG spread, the economic calendar and the gold-market sessions.
  *
  * Work runs one item at a time, so the evaluator's memory (previous prices, edges) sees sources in order.
  */
@@ -91,6 +91,8 @@ export class AlertService {
   private bySource = new Map<AlertSourceKind, AlertRule[]>();
   private fingerprint: string | null = null;
   private refs = new Map<string, InstrumentRef>();
+  /** Binance's pairs by symbol: the test network's orders name their pair by it (ADR 028). */
+  private binanceSymbols = new Map<string, InstrumentRef>();
   private refsAt = 0;
   private readonly zones = new Map<string, ZoneFacts>();
   private readonly tickerTs = new Map<string, number>();
@@ -256,7 +258,7 @@ export class AlertService {
   private async refreshRefs(): Promise<void> {
     const rows = await this.o.db
       .selectFrom('market.instruments')
-      .select(['id', 'venue_id', 'base_asset', 'quote_asset', 'asset_class'])
+      .select(['id', 'venue_id', 'venue_symbol', 'base_asset', 'quote_asset', 'asset_class'])
       .execute();
     this.refs = new Map(
       rows.map((r) => [
@@ -272,6 +274,9 @@ export class AlertService {
           }),
         },
       ]),
+    );
+    this.binanceSymbols = new Map(
+      rows.filter((r) => r.venue_id === 'binance').map((r) => [r.venue_symbol, this.refs.get(r.id)!]),
     );
     this.refsAt = this.now();
   }
@@ -314,21 +319,30 @@ export class AlertService {
 
   /** New `md:events` entries since the shared cursor (catch-up after a restart is labelled late). */
   private async marketEvents(): Promise<void> {
-    await this.follow('md:events', MARKET_CURSOR_KEY, (entryId, f, data, processedAt) =>
-      fromMarketEvent(entryId, f['type'] ?? '', data, (id) => this.refs.get(id) ?? null, processedAt),
-    );
-  }
-
-  /** New `practice:events` entries: the owners' practice fills (criterion 14.9). */
-  private async practiceEvents(): Promise<void> {
-    await this.follow(PRACTICE_EVENTS_STREAM, PRACTICE_CURSOR_KEY, (_entryId, f, data, processedAt) =>
-      fromPracticeEvent(
+    await this.follow('md:events', MARKET_CURSOR_KEY, (entryId, f, data, processedAt) => {
+      const source = fromMarketEvent(
+        entryId,
         f['type'] ?? '',
-        f['user'] ?? '',
         data,
         (id) => this.refs.get(id) ?? null,
         processedAt,
-      ),
+      );
+      return source ? [source] : [];
+    });
+  }
+
+  /**
+   * New `practice:events` entries: the owners' practice fills (criterion 14.9), their automatic
+   * trading, and its copy on the test network (ADR 028).
+   */
+  private async practiceEvents(): Promise<void> {
+    await this.follow(PRACTICE_EVENTS_STREAM, PRACTICE_CURSOR_KEY, (entryId, f, data, processedAt) =>
+      fromPracticeEvent(f['type'] ?? '', f['user'] ?? '', data, {
+        ref: (id) => this.refs.get(id) ?? null,
+        binanceRef: (symbol) => this.binanceSymbols.get(symbol) ?? null,
+        writtenAt: Number(entryId.split('-')[0]),
+        processedAt,
+      }),
     );
   }
 
@@ -340,12 +354,12 @@ export class AlertService {
   private async follow(
     stream: string,
     cursorKey: string,
-    toSource: (
+    toSources: (
       entryId: string,
       fields: Record<string, string>,
       data: unknown,
       processedAt: number,
-    ) => AlertSource | null,
+    ) => AlertSource[],
   ): Promise<void> {
     let cursor = this.cursors.get(stream);
     if (cursor === undefined) {
@@ -371,8 +385,7 @@ export class AlertService {
         } catch {
           continue;
         }
-        const s = toSource(entryId, f, data, processedAt);
-        if (s) sources.push(s);
+        sources.push(...toSources(entryId, f, data, processedAt));
       }
       await this.evaluate(sources);
       cursor = entries.at(-1)![0];

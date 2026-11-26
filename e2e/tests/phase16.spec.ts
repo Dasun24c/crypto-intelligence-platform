@@ -56,6 +56,8 @@ const AUTO_TRADE_KINDS = [
   'practice_order_filled',
   'practice_exit',
   'practice_auto_paused',
+  // Phase 17 (ADR 028): its copy on the test network too.
+  'testnet_auto_order',
 ];
 
 /** A price rounded down to the pair's price step, without floats drifting. */

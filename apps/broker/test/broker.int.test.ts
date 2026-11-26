@@ -1019,9 +1019,11 @@ describe('automatic practice trading in the broker (ADR 022, Phase 16)', () => {
     const count = async () =>
       (await owner.selectFrom('trading.auto_decisions').select('id').execute()).length;
     const before = await count();
+    // This strategy's own earliest buy (other test files of the run store decisions of their own).
     const earlier = await owner
       .selectFrom('trading.auto_decisions')
       .select('setup_id')
+      .where('strategy_id', '=', strategyId)
       .where('outcome', '=', 'placed')
       .orderBy('created_at')
       .executeTakeFirstOrThrow();
@@ -1180,6 +1182,78 @@ describe('automatic practice trading in the broker (ADR 022, Phase 16)', () => {
     for (const run of runs) expect(replayJournal(run, opts)).toMatchObject({ mismatchAt: null });
   });
 
+  it('hands a placed buy to the test-network desk in the same transaction when the copy is on, and not when it is off (ADR 028, 17.1)', async () => {
+    // A clean start: the earlier trades stopped, the pause lifted.
+    await setStrategy({ enabled: false });
+    await command('stop_auto');
+    const live = () =>
+      owner
+        .selectFrom('trading.orders')
+        .select('id')
+        .where('source', '=', 'auto')
+        .where('status', 'in', ['new', 'open', 'partially_filled'])
+        .where('parent_id', 'is', null)
+        .execute();
+    await expect.poll(async () => (await live()).length, { timeout: 10_000 }).toBe(0);
+    const switchCopy = async (on: boolean) => {
+      const row = await strategyRow();
+      await owner
+        .updateTable('trading.strategies')
+        .set({ enabled: true, testnet_enabled: on, paused_until: null, version: row.version + 1 })
+        .where('id', '=', strategyId)
+        .execute();
+      await command('strategy');
+    };
+    const handoff = (setupId: string) =>
+      owner
+        .selectFrom('trading.auto_decisions')
+        .select(['outcome', 'testnet_state', 'testnet_live_price', 'testnet_order_id', 'testnet_reason'])
+        .where('setup_id', '=', setupId)
+        .where('strategy_id', '=', strategyId)
+        .where('outcome', '=', 'placed')
+        .executeTakeFirst();
+
+    await switchCopy(true);
+    const copied = randomUUID();
+    await publish(transition(copied));
+    await expect
+      .poll(async () => (await handoff(copied))?.testnet_state, { timeout: 15_000 })
+      .toBe('pending');
+    const row = await handoff(copied);
+    // The live market's best ask it was decided on; nothing sent yet (this broker has no desk).
+    expect(dec(row!.testnet_live_price!).gt(0)).toBe(true);
+    expect(row).toMatchObject({ testnet_order_id: null, testnet_reason: null });
+    const told = async () =>
+      (await automatic()).find(
+        (m) =>
+          m.user === userId &&
+          m.event === 'decision' &&
+          (m.decision as { setupId?: string }).setupId === copied,
+      )?.decision;
+    await expect.poll(told, { timeout: 5_000 }).toMatchObject({
+      outcome: 'placed',
+      testnet: { state: 'pending', reason: null, orderId: null, priceGapPct: null },
+    });
+    // The practice digest is unchanged: the hand-off is not one of its lines.
+    const journal = await owner
+      .selectFrom('trading.journal')
+      .select('decisions')
+      .where('kind', '=', 'setup')
+      .orderBy('seq', 'desc')
+      .executeTakeFirstOrThrow();
+    expect(journal.decisions.every((l) => !l.includes('pending'))).toBe(true);
+
+    // Off: the next placed buy stays on practice balances only.
+    await publish(transition(copied, { to: 'resolved', resolution: 'invalidated' }));
+    await expect.poll(async () => (await live()).length, { timeout: 10_000 }).toBe(0);
+    await switchCopy(false);
+    const practiceOnly = randomUUID();
+    await publish(transition(practiceOnly));
+    await expect.poll(async () => (await handoff(practiceOnly))?.outcome, { timeout: 15_000 }).toBe('placed');
+    expect((await handoff(practiceOnly))?.testnet_state).toBeNull();
+    await publish(transition(practiceOnly, { to: 'resolved', resolution: 'invalidated' }));
+  });
+
   // 2026-11-23: the input loop ended silently when the lease lapsed during a host sleep and was taken
   // again under a new epoch; the broker looked healthy for 38 h while nothing was read.
   const leaseEpoch = async () =>
@@ -1220,7 +1294,19 @@ describe('automatic practice trading in the broker (ADR 022, Phase 16)', () => {
     expect(first.probe().status).toBe('ok');
   });
 
-  it('says degraded when the input loop or its lease check stops moving, and ok once it moves again', async () => {
+  it('says degraded when the input loop or its lease check stops moving, and ok once it moves again; a failing test-network desk never holds up an input', async () => {
+    // A desk whose notices fail: the setup's end must still be read past.
+    const failing = {
+      activate: () => Promise.resolve(),
+      deactivate: () => Promise.resolve(),
+      describe: () => 'test network: failing',
+      setupResolved: () => {
+        throw new Error('the desk is down');
+      },
+      autoPending: () => {
+        throw new Error('the desk is down');
+      },
+    } as unknown as NonNullable<ConstructorParameters<typeof Broker>[0]['testnet']>;
     const reader = new Redis(inject('redisUrl'));
     readers.push(reader);
     const stalling = new Broker({
@@ -1232,6 +1318,7 @@ describe('automatic practice trading in the broker (ADR 022, Phase 16)', () => {
       blockMs: 100,
       refreshMs: 500,
       stallMs: 1_500,
+      testnet: failing,
     });
     await first.stop();
     await stalling.start();

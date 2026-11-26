@@ -203,6 +203,47 @@ const outcome = (p: Promise<unknown>) =>
     () => 'failed',
   );
 
+/**
+ * The broker's exit (Phase 17): sell 0.01 BTC with a target above the last traded price, 60,000 before the
+ * pair's first trade (the middle of the book), and a stop below it.
+ */
+const EXIT = {
+  symbol: 'BTCUSDT',
+  side: 'SELL',
+  quantity: '0.01',
+  aboveType: 'LIMIT_MAKER',
+  abovePrice: '61000',
+  belowType: 'STOP_LOSS',
+  belowStopPrice: '59000',
+  newOrderRespType: 'RESULT',
+};
+
+const listStatus = (orderListId: number, l: string) => (m: any) =>
+  m.event.e === 'listStatus' && m.event.g === orderListId && m.event.l === l;
+const LIST_STATUS_KEYS = ['e', 'E', 's', 'g', 'c', 'l', 'L', 'r', 'C', 'T', 'O'];
+/** A list's legs' order ids, the stop-loss leg first. */
+const legIds = (list: Reply): [number, number] => {
+  const [stop, other] = list.body.orders as { orderId: number }[];
+  return [stop!.orderId, other!.orderId];
+};
+
+/** Signed calls for one key. The order-list tests each use a key of their own, so their order counts start empty. */
+function as(creds: Creds) {
+  type Params = Record<string, string | number>;
+  return {
+    get: (path: string, params: Params = {}) => rest('GET', path, params, { creds }),
+    del: (path: string, params: Params) => rest('DELETE', path, params, { creds }),
+    order: (params: Params) => rest('POST', '/api/v3/order', params, { creds }),
+    oco: (params: Params) => rest('POST', '/api/v3/orderList/oco', params, { creds }),
+  };
+}
+
+/** A new key, signed in on the WebSocket API and subscribed to its user-data stream. */
+async function trader(): Promise<{ creds: Creds; c: ApiClient; t: ReturnType<typeof as> }> {
+  const creds = register(sim);
+  return { creds, c: await subscribed(sim, creds), t: as(creds) };
+}
+
 beforeAll(async () => {
   sim = await startSim({ port: 0, now, pingIntervalMs: 100, marketDataIntervalMs: 100 });
   main = register(sim);
@@ -239,11 +280,13 @@ describe('Binance Spot Test Network stand-in', () => {
       status: 'TRADING',
       baseAsset: 'BTC',
       quoteAsset: 'USDT',
-      orderTypes: ['LIMIT', 'LIMIT_MAKER', 'MARKET'],
+      orderTypes: ['LIMIT', 'LIMIT_MAKER', 'MARKET', 'STOP_LOSS', 'STOP_LOSS_LIMIT'],
+      ocoAllowed: true,
       quoteOrderQtyMarketAllowed: true,
       permissionSets: [['SPOT']],
       defaultSelfTradePreventionMode: 'NONE',
     });
+    expect(btc.filters).toContainEqual({ filterType: 'MAX_NUM_ORDER_LISTS', maxNumOrderLists: 20 });
     expect(btc.filters).toContainEqual({
       filterType: 'PRICE_FILTER',
       minPrice: '0.01000000',
@@ -1130,5 +1173,999 @@ describe('Binance Spot Test Network stand-in', () => {
     } finally {
       await fees.close();
     }
+  });
+});
+
+describe('Binance Spot Test Network stand-in: OCO order lists', () => {
+  it('places a sell OCO: the answer, the legs as orders, the user-data events and one lock for both legs', async () => {
+    sim.reset();
+    const { creds, c, t } = await trader();
+    // Before the pair's first trade its last traded price is the middle of the book.
+    expect((await publicGet('/api/v3/ticker/price', { symbol: 'BTCUSDT' })).body).toEqual({
+      symbol: 'BTCUSDT',
+      price: '60000.00000000',
+    });
+    const placed = await t.oco({
+      ...EXIT,
+      listClientOrderId: 'exit-1',
+      aboveClientOrderId: 'exit-1-target',
+      belowClientOrderId: 'exit-1-stop',
+    });
+    expect(placed.status).toBe(200);
+    // A list counts as two orders.
+    expect(placed.headers.get('x-mbx-order-count-10s')).toBe('2');
+    const list = placed.body;
+    const id: number = list.orderListId;
+    const at: number = list.transactionTime;
+    const [stopId, targetId] = legIds(placed);
+    expect(targetId).toBe(stopId + 1);
+    expect(Object.keys(list)).toEqual([
+      'orderListId',
+      'contingencyType',
+      'listStatusType',
+      'listOrderStatus',
+      'listClientOrderId',
+      'transactionTime',
+      'symbol',
+      'orders',
+      'orderReports',
+    ]);
+    expect(list).toMatchObject({
+      contingencyType: 'OCO',
+      listStatusType: 'EXEC_STARTED',
+      listOrderStatus: 'EXECUTING',
+      listClientOrderId: 'exit-1',
+      symbol: 'BTCUSDT',
+      orders: [
+        { symbol: 'BTCUSDT', orderId: stopId, clientOrderId: 'exit-1-stop' },
+        { symbol: 'BTCUSDT', orderId: targetId, clientOrderId: 'exit-1-target' },
+      ],
+    });
+    // The stop-loss leg first, as Binance's example lists them.
+    const leg = {
+      symbol: 'BTCUSDT',
+      orderListId: id,
+      transactTime: at,
+      origQty: '0.01000000',
+      executedQty: '0.00000000',
+      origQuoteOrderQty: '0.00000000',
+      cummulativeQuoteQty: '0.00000000',
+      status: 'NEW',
+      timeInForce: 'GTC',
+      side: 'SELL',
+      selfTradePreventionMode: 'NONE',
+    };
+    expect(list.orderReports).toEqual([
+      {
+        ...leg,
+        orderId: stopId,
+        clientOrderId: 'exit-1-stop',
+        price: '0.00000000',
+        type: 'STOP_LOSS',
+        stopPrice: '59000.00000000',
+        workingTime: -1,
+      },
+      {
+        ...leg,
+        orderId: targetId,
+        clientOrderId: 'exit-1-target',
+        price: '61000.00000000',
+        type: 'LIMIT_MAKER',
+        workingTime: at,
+      },
+    ]);
+    expect(Object.keys(list.orderReports[0])).toEqual([
+      'symbol',
+      'orderId',
+      'orderListId',
+      'clientOrderId',
+      'transactTime',
+      'price',
+      'origQty',
+      'executedQty',
+      'origQuoteOrderQty',
+      'cummulativeQuoteQty',
+      'status',
+      'timeInForce',
+      'type',
+      'side',
+      'stopPrice',
+      'workingTime',
+      'selfTradePreventionMode',
+    ]);
+
+    // User data: each leg's NEW, then the list's status, then the locked BTC.
+    const stopNew = await c.event(report(stopId, 'NEW'));
+    const targetNew = await c.event(report(targetId, 'NEW'));
+    const started = await c.event(listStatus(id, 'EXEC_STARTED'));
+    const locked = await c.event(position('BTC', '0.01000000'));
+    const seen = [stopNew, targetNew, started, locked].map((m) => c.events.indexOf(m));
+    expect(seen).toEqual([...seen].sort((x, y) => x - y));
+    expect(Object.keys(stopNew.event).sort()).toEqual([...EXECUTION_REPORT_KEYS].sort());
+    expect(stopNew.event).toMatchObject({
+      c: 'exit-1-stop',
+      S: 'SELL',
+      o: 'STOP_LOSS',
+      f: 'GTC',
+      q: '0.01000000',
+      p: '0.00000000',
+      P: '59000.00000000',
+      g: id,
+      x: 'NEW',
+      X: 'NEW',
+      w: false,
+      W: -1,
+    });
+    expect(targetNew.event).toMatchObject({
+      c: 'exit-1-target',
+      o: 'LIMIT_MAKER',
+      p: '61000.00000000',
+      P: '0.00000000',
+      g: id,
+      X: 'NEW',
+      w: true,
+      W: at,
+    });
+    expect(Object.keys(started.event).sort()).toEqual([...LIST_STATUS_KEYS].sort());
+    expect(started).toEqual({
+      subscriptionId: 0,
+      event: {
+        e: 'listStatus',
+        E: at,
+        s: 'BTCUSDT',
+        g: id,
+        c: 'OCO',
+        l: 'EXEC_STARTED',
+        L: 'EXECUTING',
+        r: 'NONE',
+        C: 'exit-1',
+        T: at,
+        O: [
+          { s: 'BTCUSDT', i: stopId, c: 'exit-1-stop' },
+          { s: 'BTCUSDT', i: targetId, c: 'exit-1-target' },
+        ],
+      },
+    });
+    expect(locked.event.B).toContainEqual({ a: 'BTC', f: '0.99000000', l: '0.01000000' });
+
+    // The target rests on the book (behind the market makers' asks); the stop waits off it.
+    expect(sim.balances(creds.apiKey)).toContainEqual({
+      asset: 'BTC',
+      free: '0.99000000',
+      locked: '0.01000000',
+    });
+    const depth = await publicGet('/api/v3/depth', { symbol: 'BTCUSDT', limit: 20 });
+    expect(depth.body.asks).toHaveLength(11);
+    expect(depth.body.asks[10]).toEqual(['61000.00000000', '0.01000000']);
+    expect(depth.body.bids).toHaveLength(10);
+
+    // Each leg is an order of its own, with its list, type and stop price.
+    expect(
+      (await t.get('/api/v3/order', { symbol: 'BTCUSDT', origClientOrderId: 'exit-1-stop' })).body,
+    ).toMatchObject({
+      orderId: stopId,
+      orderListId: id,
+      type: 'STOP_LOSS',
+      status: 'NEW',
+      price: '0.00000000',
+      stopPrice: '59000.00000000',
+      isWorking: false,
+      workingTime: -1,
+    });
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: targetId })).body).toMatchObject({
+      clientOrderId: 'exit-1-target',
+      orderListId: id,
+      type: 'LIMIT_MAKER',
+      price: '61000.00000000',
+      stopPrice: '0.00000000',
+      isWorking: true,
+      workingTime: at,
+    });
+    const open = await t.get('/api/v3/openOrders', { symbol: 'BTCUSDT' });
+    expect(
+      open.body.map((o: { orderId: number; orderListId: number; type: string }) => o.orderListId),
+    ).toEqual([id, id]);
+    expect(open.body.map((o: { type: string }) => o.type)).toEqual(['STOP_LOSS', 'LIMIT_MAKER']);
+    expect(sim.orderLists(creds.apiKey)).toEqual([
+      {
+        orderListId: id,
+        listClientOrderId: 'exit-1',
+        apiKey: creds.apiKey,
+        symbol: 'BTCUSDT',
+        contingencyType: 'OCO',
+        listStatusType: 'EXEC_STARTED',
+        listOrderStatus: 'EXECUTING',
+        orders: [
+          { orderId: stopId, clientOrderId: 'exit-1-stop' },
+          { orderId: targetId, clientOrderId: 'exit-1-target' },
+        ],
+        transactionTime: at,
+      },
+    ]);
+    expect(sim.ordersByClientId('exit-1-stop')).toEqual([
+      expect.objectContaining({
+        type: 'STOP_LOSS',
+        stopPrice: '59000.00000000',
+        orderListId: id,
+        status: 'NEW',
+      }),
+    ]);
+
+    // The other answer forms: ACK, FULL (with the fills: none, a new list never trades) and RESULT unasked.
+    const ack = await t.oco({
+      ...EXIT,
+      symbol: 'ETHUSDT',
+      quantity: '0.1',
+      abovePrice: '3100',
+      belowStopPrice: '2900',
+      newOrderRespType: 'ACK',
+    });
+    expect(ack.body.listOrderStatus).toBe('EXECUTING');
+    expect(ack.body.orderReports.map((r: object) => Object.keys(r))).toEqual([
+      ['symbol', 'orderId', 'orderListId', 'clientOrderId', 'transactTime'],
+      ['symbol', 'orderId', 'orderListId', 'clientOrderId', 'transactTime'],
+    ]);
+    const full = await t.oco({
+      ...EXIT,
+      symbol: 'SOLUSDT',
+      quantity: '1',
+      abovePrice: '160',
+      belowStopPrice: '140',
+      newOrderRespType: 'FULL',
+    });
+    expect(full.body.orderReports.map((r: { fills: unknown[] }) => r.fills)).toEqual([[], []]);
+    const { newOrderRespType: _form, ...unasked } = EXIT;
+    const result = await t.oco({
+      ...unasked,
+      symbol: 'PAXGUSDT',
+      quantity: '0.01',
+      abovePrice: '2700',
+      belowStopPrice: '2500',
+    });
+    expect(result.body.orderReports[1]).toMatchObject({ type: 'LIMIT_MAKER', price: '2700.00000000' });
+    expect(result.body.orderReports[1]).not.toHaveProperty('fills');
+    c.ws.close();
+  });
+
+  it('refuses lists that break the parameters, the filters or the price rules, exceed the balance, or reuse a live id', async () => {
+    sim.reset();
+    const creds = register(sim);
+    const t = as(creds);
+    const refused = (code: number, msg: string) => ({ status: 400, body: { code, msg } });
+
+    // Parameters, in Binance's codes.
+    const { aboveType: _type, ...noAboveType } = EXIT;
+    expect(await t.oco(noAboveType)).toMatchObject(
+      refused(-1102, "Mandatory parameter 'aboveType' was not sent, was empty/null, or malformed."),
+    );
+    const notInOco = refused(-1158, 'Order type not supported in OCO.');
+    expect(await t.oco({ ...EXIT, aboveType: 'LIMIT' })).toMatchObject(notInOco);
+    // The stand-in's lists take no TAKE_PROFIT legs.
+    expect(await t.oco({ ...EXIT, aboveType: 'TAKE_PROFIT' })).toMatchObject(notInOco);
+    expect(await t.oco({ ...EXIT, belowType: 'LIMIT_MAKER', belowPrice: '59000' })).toMatchObject(
+      refused(-1168, 'At least one OCO order must be contingent.'),
+    );
+    const combination = refused(-1014, 'Unsupported order combination.');
+    expect(await t.oco({ ...EXIT, aboveType: 'STOP_LOSS' })).toMatchObject(combination);
+    // In a sell list the stop goes below and the limit maker above; in a buy list the other way round.
+    expect(await t.oco({ ...EXIT, aboveType: 'STOP_LOSS', belowType: 'LIMIT_MAKER' })).toMatchObject(
+      refused(-1197, 'A stop loss order in a sell OCO must be below.'),
+    );
+    expect(await t.oco({ ...EXIT, side: 'BUY' })).toMatchObject(
+      refused(-1165, 'A limit order in a buy OCO must be below.'),
+    );
+    // The stand-in holds sell lists only.
+    expect(
+      await t.oco({
+        ...EXIT,
+        side: 'BUY',
+        aboveType: 'STOP_LOSS',
+        aboveStopPrice: '61000',
+        belowType: 'LIMIT_MAKER',
+        belowPrice: '59000',
+      }),
+    ).toMatchObject(combination);
+    expect(await t.oco({ ...EXIT, belowPrice: '58900' })).toMatchObject(
+      refused(-1106, "Parameter 'belowPrice' sent when not required."),
+    );
+    expect(await t.oco({ ...EXIT, aboveTimeInForce: 'GTC' })).toMatchObject(
+      refused(-1106, "Parameter 'aboveTimeInForce' sent when not required."),
+    );
+    expect(await t.oco({ ...EXIT, belowType: 'STOP_LOSS_LIMIT', belowPrice: '58900' })).toMatchObject(
+      refused(-1102, "Mandatory parameter 'belowTimeInForce' was not sent, was empty/null, or malformed."),
+    );
+    expect(await t.oco({ ...EXIT, listClientOrderId: 'exit.1' })).toMatchObject({
+      status: 400,
+      body: { code: -1100 },
+    });
+
+    // The pair's filters, for each leg.
+    const failure = (filter: string) => refused(-1013, `Filter failure: ${filter}`);
+    expect(await t.oco({ ...EXIT, abovePrice: '61000.005' })).toMatchObject(failure('PRICE_FILTER'));
+    expect(await t.oco({ ...EXIT, belowStopPrice: '59000.001' })).toMatchObject(failure('PRICE_FILTER'));
+    expect(await t.oco({ ...EXIT, quantity: '0.000015' })).toMatchObject(failure('LOT_SIZE'));
+    // 0.0001 BTC is worth 6.10 USDT at the target but 4.00 at the stop, under the minimum of 5.
+    expect(await t.oco({ ...EXIT, quantity: '0.0001', belowStopPrice: '40000' })).toMatchObject(
+      failure('NOTIONAL'),
+    );
+
+    // The prices against the last traded price (60,000 before the first trade): target > last > stop.
+    const badPrices = refused(-2010, 'The relationship of the prices for the orders is not correct.');
+    expect(await t.oco({ ...EXIT, abovePrice: '60000' })).toMatchObject(badPrices);
+    expect(await t.oco({ ...EXIT, belowStopPrice: '60000' })).toMatchObject(badPrices);
+    expect(await t.oco({ ...EXIT, abovePrice: '58000' })).toMatchObject(badPrices);
+    // Another trade at 61,500 puts the last price above the target.
+    sim.print('BTCUSDT', '61500');
+    expect(await t.oco(EXIT)).toMatchObject(badPrices);
+    // One at 59,000, with the market makers' bids still from 59,990: a target at 59,500 is above the last
+    // price but would trade at once.
+    sim.print('BTCUSDT', '59000');
+    expect(await t.oco({ ...EXIT, abovePrice: '59500', belowStopPrice: '58000' })).toMatchObject(
+      refused(-2010, 'Order would immediately match and take.'),
+    );
+    sim.print('BTCUSDT', '60000');
+
+    // The balance: a sell list needs its quantity of the base asset free.
+    expect(await t.oco({ ...EXIT, quantity: '1.5' })).toMatchObject(
+      refused(-2010, 'Account has insufficient balance for requested action.'),
+    );
+
+    // A client id still in use: the live list's, an open leg's, or one id for both legs.
+    const duplicate = refused(-2010, 'Duplicate order sent.');
+    const first = await t.oco({
+      ...EXIT,
+      listClientOrderId: 'dup-list',
+      aboveClientOrderId: 'dup-target',
+      belowClientOrderId: 'dup-stop',
+    });
+    expect(first.status).toBe(200);
+    expect(await t.oco({ ...EXIT, listClientOrderId: 'dup-list' })).toMatchObject(duplicate);
+    expect(await t.oco({ ...EXIT, aboveClientOrderId: 'dup-stop' })).toMatchObject(duplicate);
+    expect(
+      await t.oco({ ...EXIT, aboveClientOrderId: 'one-id', belowClientOrderId: 'one-id' }),
+    ).toMatchObject(duplicate);
+    // A single order may not take a leg's client id either.
+    expect(await t.order({ ...LIMIT_BUY, newClientOrderId: 'dup-target' })).toMatchObject(duplicate);
+    // Nothing refused was made.
+    expect(sim.orderLists(creds.apiKey)).toHaveLength(1);
+    expect(sim.orders(creds.apiKey)).toHaveLength(2);
+    expect(sim.balances(creds.apiKey)).toContainEqual({
+      asset: 'BTC',
+      free: '0.99000000',
+      locked: '0.01000000',
+    });
+    // Once the list has ended, its client id may be used again.
+    expect(
+      (await t.del('/api/v3/orderList', { symbol: 'BTCUSDT', listClientOrderId: 'dup-list' })).status,
+    ).toBe(200);
+    const again = await t.oco({ ...EXIT, listClientOrderId: 'dup-list' });
+    expect(again.status).toBe(200);
+    expect(again.body.orderListId).toBeGreaterThan(first.body.orderListId);
+  });
+
+  it('counts a list as two orders against the order rate limit, and holds at most 20 live lists a pair', async () => {
+    sim.reset();
+    const t = as(register(sim));
+    const small = { ...LIMIT_BUY, quantity: '0.0001', price: '50000' };
+    // Just after a 10-second boundary, so everything sits in one window.
+    frozen = Math.ceil(Date.now() / 10_000) * 10_000 + 100;
+    try {
+      const ids: number[] = [];
+      for (let i = 1; i <= 20; i++) {
+        const r = await t.oco({ ...EXIT, quantity: '0.001', abovePrice: String(61_000 + i) });
+        expect(r.status).toBe(200);
+        expect(r.headers.get('x-mbx-order-count-10s')).toBe(String(2 * i));
+        ids.push(r.body.orderListId);
+      }
+      expect(await t.oco(EXIT)).toMatchObject({
+        status: 400,
+        body: { code: -1013, msg: 'Filter failure: MAX_NUM_ORDER_LISTS' },
+      });
+      expect(
+        await t.oco({
+          ...EXIT,
+          symbol: 'ETHUSDT',
+          quantity: '0.1',
+          abovePrice: '3100',
+          belowStopPrice: '2900',
+        }),
+      ).toMatchObject({ status: 200 });
+      expect((await t.del('/api/v3/orderList', { symbol: 'BTCUSDT', orderListId: ids[0]! })).status).toBe(
+        200,
+      );
+      for (let i = 43; i <= 49; i++)
+        expect((await t.order(small)).headers.get('x-mbx-order-count-10s')).toBe(String(i));
+      // 49 orders in this window: a list (two more) is refused, a single order is not.
+      const over = await t.oco(EXIT);
+      expect(over).toMatchObject({
+        status: 429,
+        body: { code: -1015, msg: 'Too many new orders; current limit is 50 orders per 10 SECOND.' },
+      });
+      expect(over.headers.get('retry-after')).toBe('10');
+      expect((await t.order(small)).headers.get('x-mbx-order-count-10s')).toBe('50');
+      expect(sim.orderLists().filter((l) => l.listOrderStatus === 'EXECUTING')).toHaveLength(20);
+    } finally {
+      frozen = null;
+    }
+  });
+
+  it('fills the target: the stop expires (OCO_TRIGGER), the list is ALL_DONE and the balances move once', async () => {
+    sim.reset();
+    const { creds, c, t } = await trader();
+    const placed = await t.oco({
+      ...EXIT,
+      listClientOrderId: 'exit-2',
+      aboveClientOrderId: 'exit-2-target',
+      belowClientOrderId: 'exit-2-stop',
+    });
+    const id: number = placed.body.orderListId;
+    const [stopId, targetId] = legIds(placed);
+    // Another trade at 61,200: the target, at or through it, fills in full at its own price.
+    sim.print('BTCUSDT', '61200');
+    const traded = await c.event(report(targetId, 'TRADE'));
+    const expired = await c.event(report(stopId, 'EXPIRED'));
+    const done = await c.event(listStatus(id, 'ALL_DONE'));
+    expect(c.events.indexOf(traded)).toBeLessThan(c.events.indexOf(expired));
+    expect(c.events.indexOf(expired)).toBeLessThan(c.events.indexOf(done));
+    expect(traded.event).toMatchObject({
+      o: 'LIMIT_MAKER',
+      g: id,
+      X: 'FILLED',
+      l: '0.01000000',
+      L: '61000.00000000',
+      z: '0.01000000',
+      Z: '610.00000000',
+      N: 'USDT',
+      m: true,
+    });
+    expect(Object.keys(expired.event).sort()).toEqual([...EXECUTION_REPORT_KEYS, 'eR'].sort());
+    expect(expired.event).toMatchObject({
+      c: 'exit-2-stop',
+      o: 'STOP_LOSS',
+      P: '59000.00000000',
+      g: id,
+      x: 'EXPIRED',
+      X: 'EXPIRED',
+      eR: 'OCO_TRIGGER',
+      z: '0.00000000',
+      w: false,
+      W: -1,
+    });
+    expect(done.event).toMatchObject({
+      e: 'listStatus',
+      c: 'OCO',
+      l: 'ALL_DONE',
+      L: 'ALL_DONE',
+      r: 'NONE',
+      C: 'exit-2',
+      O: [
+        { s: 'BTCUSDT', i: stopId, c: 'exit-2-stop' },
+        { s: 'BTCUSDT', i: targetId, c: 'exit-2-target' },
+      ],
+    });
+    // 1 - 0.01 BTC; 10000 + 0.01 x 61000 USDT; nothing left locked.
+    expect(sim.balances(creds.apiKey)).toEqual(
+      expect.arrayContaining([
+        { asset: 'BTC', free: '0.99000000', locked: '0.00000000' },
+        { asset: 'USDT', free: '10610.00000000', locked: '0.00000000' },
+      ]),
+    );
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: stopId })).body).toMatchObject({
+      status: 'EXPIRED',
+      isWorking: false,
+      workingTime: -1,
+    });
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: targetId })).body).toMatchObject({
+      status: 'FILLED',
+      executedQty: '0.01000000',
+    });
+    expect((await t.get('/api/v3/myTrades', { symbol: 'BTCUSDT' })).body).toEqual([
+      expect.objectContaining({
+        orderId: targetId,
+        orderListId: id,
+        price: '61000.00000000',
+        qty: '0.01000000',
+        quoteQty: '610.00000000',
+        isBuyer: false,
+        isMaker: true,
+      }),
+    ]);
+    expect((await t.get('/api/v3/orderList', { origClientOrderId: 'exit-2' })).body).toMatchObject({
+      orderListId: id,
+      listStatusType: 'ALL_DONE',
+      listOrderStatus: 'ALL_DONE',
+    });
+    expect((await t.get('/api/v3/openOrderList')).body).toEqual([]);
+    // The print is the last traded price; the market makers' asks are left as they were.
+    expect((await publicGet('/api/v3/ticker/price', { symbol: 'BTCUSDT' })).body.price).toBe(
+      '61200.00000000',
+    );
+    expect((await publicGet('/api/v3/depth', { symbol: 'BTCUSDT', limit: 1 })).body.asks).toEqual([
+      ['60010.00000000', '0.05000000'],
+    ]);
+    // With the list done its client id may be used again, priced around the new last price.
+    expect(
+      (await t.oco({ ...EXIT, listClientOrderId: 'exit-2', abovePrice: '62000', belowStopPrice: '60000' }))
+        .status,
+    ).toBe(200);
+    c.ws.close();
+  });
+
+  it('triggers the stop on a trade at or below it: it sells at market into the bids and the target expires', async () => {
+    sim.reset();
+    const { creds, c, t } = await trader();
+    const placed = await t.oco({ ...EXIT, belowStopPrice: '59975', listClientOrderId: 'exit-3' });
+    const id: number = placed.body.orderListId;
+    const [stopId, targetId] = legIds(placed);
+    // Another trader sells 0.2 BTC through the bids down to 59,970, below the stop.
+    sim.trade('BTCUSDT', 'SELL', '0.2', '59970');
+    const expired = await c.event(report(targetId, 'EXPIRED'));
+    const sold = await c.event(report(stopId, 'TRADE'));
+    const done = await c.event(listStatus(id, 'ALL_DONE'));
+    expect(c.events.indexOf(expired)).toBeLessThan(c.events.indexOf(sold));
+    expect(c.events.indexOf(sold)).toBeLessThan(c.events.indexOf(done));
+    expect(expired.event).toMatchObject({
+      o: 'LIMIT_MAKER',
+      g: id,
+      X: 'EXPIRED',
+      eR: 'OCO_TRIGGER',
+      w: false,
+    });
+    // A taker sale at what the bids hold from 59,970; the stop has worked since its trigger.
+    expect(sold.event).toMatchObject({
+      o: 'STOP_LOSS',
+      g: id,
+      P: '59975.00000000',
+      X: 'FILLED',
+      l: '0.01000000',
+      L: '59970.00000000',
+      Z: '599.70000000',
+      m: false,
+      w: false,
+    });
+    expect(sold.event.W).toBeGreaterThan(0);
+    expect(sim.balances(creds.apiKey)).toEqual(
+      expect.arrayContaining([
+        { asset: 'BTC', free: '0.99000000', locked: '0.00000000' },
+        { asset: 'USDT', free: '10599.70000000', locked: '0.00000000' },
+      ]),
+    );
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: stopId })).body).toMatchObject({
+      status: 'FILLED',
+      type: 'STOP_LOSS',
+      isWorking: true,
+      workingTime: sold.event.W,
+    });
+    expect((await t.get('/api/v3/myTrades', { symbol: 'BTCUSDT', orderId: stopId })).body).toEqual([
+      expect.objectContaining({
+        orderListId: id,
+        price: '59970.00000000',
+        qty: '0.01000000',
+        isBuyer: false,
+        isMaker: false,
+      }),
+    ]);
+    // The target left the book.
+    expect((await publicGet('/api/v3/depth', { symbol: 'BTCUSDT', limit: 20 })).body.asks).toHaveLength(10);
+
+    // At or below: a trade above the stop leaves it waiting, one at its price triggers it.
+    const second = await t.oco({ ...EXIT, belowStopPrice: '59500', listClientOrderId: 'exit-4' });
+    const [stop2] = legIds(second);
+    sim.print('BTCUSDT', '59501');
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: stop2 })).body).toMatchObject({
+      status: 'NEW',
+      workingTime: -1,
+    });
+    sim.print('BTCUSDT', '59500');
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: stop2 })).body).toMatchObject({
+      status: 'FILLED',
+      executedQty: '0.01000000',
+      cummulativeQuoteQty: '599.70000000',
+    });
+    expect(
+      (await t.get('/api/v3/orderList', { orderListId: second.body.orderListId })).body.listOrderStatus,
+    ).toBe('ALL_DONE');
+    c.ws.close();
+  });
+
+  it('a part fill of the target expires the stop at once; the list ends when the rest fills', async () => {
+    sim.reset();
+    const { creds, c, t } = await trader();
+    // A target at 60,005, inside the spread: the best ask.
+    const placed = await t.oco({ ...EXIT, abovePrice: '60005', listClientOrderId: 'exit-5' });
+    const id: number = placed.body.orderListId;
+    const [stopId, targetId] = legIds(placed);
+    expect((await publicGet('/api/v3/ticker/bookTicker', { symbol: 'BTCUSDT' })).body).toMatchObject({
+      askPrice: '60005.00000000',
+      askQty: '0.01000000',
+    });
+    sim.trade('BTCUSDT', 'BUY', '0.004', '60005');
+    const part = await c.event(report(targetId, 'TRADE'));
+    const expired = await c.event(report(stopId, 'EXPIRED'));
+    expect(part.event).toMatchObject({
+      X: 'PARTIALLY_FILLED',
+      l: '0.00400000',
+      L: '60005.00000000',
+      w: true,
+    });
+    expect(expired.event).toMatchObject({ X: 'EXPIRED', eR: 'OCO_TRIGGER', g: id });
+    expect(c.events.indexOf(part)).toBeLessThan(c.events.indexOf(expired));
+    // The list goes on while its target works.
+    expect(c.events.some(listStatus(id, 'ALL_DONE'))).toBe(false);
+    expect((await t.get('/api/v3/orderList', { orderListId: id })).body).toMatchObject({
+      listStatusType: 'EXEC_STARTED',
+      listOrderStatus: 'EXECUTING',
+    });
+    expect(
+      (await t.get('/api/v3/openOrderList')).body.map((l: { orderListId: number }) => l.orderListId),
+    ).toEqual([id]);
+    expect(sim.balances(creds.apiKey)).toContainEqual({
+      asset: 'BTC',
+      free: '0.99000000',
+      locked: '0.00600000',
+    });
+    // The expired stop no longer triggers.
+    sim.print('BTCUSDT', '58000');
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: stopId })).body.status).toBe(
+      'EXPIRED',
+    );
+    sim.trade('BTCUSDT', 'BUY', '0.006', '60005');
+    const filled = await c.event(
+      (m) => m.event.e === 'executionReport' && m.event.i === targetId && m.event.X === 'FILLED',
+    );
+    const done = await c.event(listStatus(id, 'ALL_DONE'));
+    expect(c.events.indexOf(filled)).toBeLessThan(c.events.indexOf(done));
+    // 0.01 BTC sold at 60,005 in two parts.
+    expect(sim.balances(creds.apiKey)).toEqual(
+      expect.arrayContaining([
+        { asset: 'BTC', free: '0.99000000', locked: '0.00000000' },
+        { asset: 'USDT', free: '10600.05000000', locked: '0.00000000' },
+      ]),
+    );
+    expect(
+      (await t.get('/api/v3/myTrades', { symbol: 'BTCUSDT', orderId: targetId })).body.map(
+        (x: { qty: string; orderListId: number }) => [x.qty, x.orderListId],
+      ),
+    ).toEqual([
+      ['0.00400000', id],
+      ['0.00600000', id],
+    ]);
+    c.ws.close();
+  });
+
+  it('cancels a list with DELETE /api/v3/orderList, and the whole list when one leg is cancelled', async () => {
+    sim.reset();
+    const { creds, c, t } = await trader();
+    const a = await t.oco({
+      ...EXIT,
+      listClientOrderId: 'exit-6',
+      aboveClientOrderId: 'exit-6-target',
+      belowClientOrderId: 'exit-6-stop',
+    });
+    const idA: number = a.body.orderListId;
+    const [stopA, targetA] = legIds(a);
+    const cancelled = await t.del('/api/v3/orderList', {
+      symbol: 'BTCUSDT',
+      listClientOrderId: 'exit-6',
+      newClientOrderId: 'cancel-6',
+    });
+    expect(cancelled.status).toBe(200);
+    const at: number = cancelled.body.transactionTime;
+    expect(cancelled.body).toMatchObject({
+      orderListId: idA,
+      contingencyType: 'OCO',
+      listStatusType: 'ALL_DONE',
+      listOrderStatus: 'ALL_DONE',
+      listClientOrderId: 'exit-6',
+      symbol: 'BTCUSDT',
+      orders: a.body.orders,
+    });
+    const leg = {
+      symbol: 'BTCUSDT',
+      orderListId: idA,
+      clientOrderId: 'cancel-6',
+      transactTime: at,
+      origQty: '0.01000000',
+      executedQty: '0.00000000',
+      origQuoteOrderQty: '0.00000000',
+      cummulativeQuoteQty: '0.00000000',
+      status: 'CANCELED',
+      timeInForce: 'GTC',
+      side: 'SELL',
+      selfTradePreventionMode: 'NONE',
+    };
+    expect(cancelled.body.orderReports).toEqual([
+      {
+        ...leg,
+        origClientOrderId: 'exit-6-stop',
+        orderId: stopA,
+        price: '0.00000000',
+        type: 'STOP_LOSS',
+        stopPrice: '59000.00000000',
+      },
+      {
+        ...leg,
+        origClientOrderId: 'exit-6-target',
+        orderId: targetA,
+        price: '61000.00000000',
+        type: 'LIMIT_MAKER',
+      },
+    ]);
+    const stopGone = await c.event(report(stopA, 'CANCELED'));
+    const targetGone = await c.event(report(targetA, 'CANCELED'));
+    const done = await c.event(listStatus(idA, 'ALL_DONE'));
+    expect(stopGone.event).toMatchObject({ c: 'cancel-6', C: 'exit-6-stop', X: 'CANCELED', g: idA });
+    expect(targetGone.event).toMatchObject({ c: 'cancel-6', C: 'exit-6-target', X: 'CANCELED', g: idA });
+    expect(done.event).toMatchObject({ l: 'ALL_DONE', L: 'ALL_DONE', C: 'exit-6', T: at });
+    expect(c.events.indexOf(targetGone)).toBeLessThan(c.events.indexOf(done));
+    expect(sim.balances(creds.apiKey)).toContainEqual({
+      asset: 'BTC',
+      free: '1.00000000',
+      locked: '0.00000000',
+    });
+    // An ended list, or none at all, is unknown to cancel.
+    const unknown = { status: 400, body: { code: -2011, msg: 'Unknown order sent.' } };
+    expect(await t.del('/api/v3/orderList', { symbol: 'BTCUSDT', orderListId: idA })).toMatchObject(unknown);
+    expect(await t.del('/api/v3/orderList', { symbol: 'BTCUSDT', orderListId: 999_999 })).toMatchObject(
+      unknown,
+    );
+    expect(await t.del('/api/v3/orderList', { symbol: 'BTCUSDT' })).toMatchObject({
+      status: 400,
+      body: { code: -1102 },
+    });
+
+    // Cancelling one leg cancels the whole list; the answer is that leg's.
+    const b = await t.oco({ ...EXIT, listClientOrderId: 'exit-7', belowClientOrderId: 'exit-7-stop' });
+    const idB: number = b.body.orderListId;
+    const [stopB, targetB] = legIds(b);
+    const one = await t.del('/api/v3/order', {
+      symbol: 'BTCUSDT',
+      origClientOrderId: 'exit-7-stop',
+      newClientOrderId: 'cancel-7',
+    });
+    expect(one.body).toMatchObject({
+      orderId: stopB,
+      orderListId: idB,
+      origClientOrderId: 'exit-7-stop',
+      clientOrderId: 'cancel-7',
+      status: 'CANCELED',
+      type: 'STOP_LOSS',
+      stopPrice: '59000.00000000',
+    });
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: targetB })).body.status).toBe(
+      'CANCELED',
+    );
+    expect((await c.event(report(targetB, 'CANCELED'))).event.c).toBe('cancel-7');
+    await c.event(listStatus(idB, 'ALL_DONE'));
+    expect((await t.get('/api/v3/orderList', { orderListId: idB })).body.listOrderStatus).toBe('ALL_DONE');
+
+    // By order list id, on its own pair only.
+    const d = await t.oco(EXIT);
+    const idD: number = d.body.orderListId;
+    expect(await t.del('/api/v3/orderList', { symbol: 'ETHUSDT', orderListId: idD })).toMatchObject(unknown);
+    expect((await t.del('/api/v3/orderList', { symbol: 'BTCUSDT', orderListId: idD })).body).toMatchObject({
+      orderListId: idD,
+      listOrderStatus: 'ALL_DONE',
+    });
+    expect((await t.get('/api/v3/openOrderList')).body).toEqual([]);
+    expect((await t.get('/api/v3/openOrders')).body).toEqual([]);
+    expect(sim.balances(creds.apiKey)).toContainEqual({
+      asset: 'BTC',
+      free: '1.00000000',
+      locked: '0.00000000',
+    });
+    c.ws.close();
+  });
+
+  it('answers GET /api/v3/orderList by id or client id, and GET /api/v3/openOrderList for every pair', async () => {
+    sim.reset();
+    const t = as(register(sim));
+    const btc = await t.oco({ ...EXIT, listClientOrderId: 'q-btc' });
+    const eth = await t.oco({
+      ...EXIT,
+      symbol: 'ETHUSDT',
+      quantity: '0.1',
+      abovePrice: '3100',
+      belowStopPrice: '2900',
+      listClientOrderId: 'q-eth',
+    });
+    // The list without its orders' reports.
+    const expected = {
+      orderListId: btc.body.orderListId,
+      contingencyType: 'OCO',
+      listStatusType: 'EXEC_STARTED',
+      listOrderStatus: 'EXECUTING',
+      listClientOrderId: 'q-btc',
+      transactionTime: btc.body.transactionTime,
+      symbol: 'BTCUSDT',
+      orders: btc.body.orders,
+    };
+    expect((await t.get('/api/v3/orderList', { orderListId: btc.body.orderListId })).body).toEqual(expected);
+    expect((await t.get('/api/v3/orderList', { origClientOrderId: 'q-btc' })).body).toEqual(expected);
+    const open = await t.get('/api/v3/openOrderList');
+    expect(open.body).toHaveLength(2);
+    expect(open.body[0]).toEqual(expected);
+    expect(open.body[1]).toMatchObject({ listClientOrderId: 'q-eth', symbol: 'ETHUSDT' });
+    // Another key's lists are not this key's.
+    expect(await rest('GET', '/api/v3/orderList', { orderListId: btc.body.orderListId })).toMatchObject({
+      status: 400,
+      body: { code: -2013 },
+    });
+    expect((await rest('GET', '/api/v3/openOrderList')).body).toEqual([]);
+    const missing = { status: 400, body: { code: -2013, msg: 'Order does not exist.' } };
+    expect(await t.get('/api/v3/orderList', { orderListId: 999_999 })).toMatchObject(missing);
+    expect(await t.get('/api/v3/orderList', { origClientOrderId: 'never-sent' })).toMatchObject(missing);
+    expect(await t.get('/api/v3/orderList')).toMatchObject({
+      status: 400,
+      body: {
+        code: -1102,
+        msg: "Param 'origClientOrderId' or 'orderListId' must be sent, but both were empty/null!",
+      },
+    });
+    // An ended list can still be asked about, but is no longer open; its legs stay in allOrders.
+    expect((await t.del('/api/v3/orderList', { symbol: 'ETHUSDT', listClientOrderId: 'q-eth' })).status).toBe(
+      200,
+    );
+    expect((await t.get('/api/v3/orderList', { origClientOrderId: 'q-eth' })).body).toMatchObject({
+      listStatusType: 'ALL_DONE',
+      listOrderStatus: 'ALL_DONE',
+    });
+    expect(
+      (await t.get('/api/v3/openOrderList')).body.map(
+        (l: { listClientOrderId: string }) => l.listClientOrderId,
+      ),
+    ).toEqual(['q-btc']);
+    const all = await t.get('/api/v3/allOrders', { symbol: 'ETHUSDT' });
+    expect(
+      all.body.map((o: { type: string; status: string; orderListId: number }) => [
+        o.type,
+        o.status,
+        o.orderListId,
+      ]),
+    ).toEqual([
+      ['STOP_LOSS', 'CANCELED', eth.body.orderListId],
+      ['LIMIT_MAKER', 'CANCELED', eth.body.orderListId],
+    ]);
+  });
+
+  it('a STOP_LOSS_LIMIT leg becomes a limit sell at its price when triggered, resting while the bids are below it', async () => {
+    sim.reset();
+    const { creds, c, t } = await trader();
+    sim.setBook('BTCUSDT', [['59000', '1']], [['60010', '1']]);
+    // Before any trade, the last price is the middle of this book: 59,505.
+    const placed = await t.oco({
+      ...EXIT,
+      belowType: 'STOP_LOSS_LIMIT',
+      belowStopPrice: '59400',
+      belowPrice: '59300',
+      belowTimeInForce: 'GTC',
+    });
+    expect(placed.body.orderReports[0]).toMatchObject({
+      type: 'STOP_LOSS_LIMIT',
+      price: '59300.00000000',
+      stopPrice: '59400.00000000',
+      timeInForce: 'GTC',
+      workingTime: -1,
+    });
+    const id: number = placed.body.orderListId;
+    const [stopId, targetId] = legIds(placed);
+    sim.print('BTCUSDT', '59400');
+    expect((await c.event(report(targetId, 'EXPIRED'))).event.eR).toBe('OCO_TRIGGER');
+    // No bid at 59,300 or more: the limit sell rests as the best ask, still holding the list's lock.
+    expect((await t.get('/api/v3/order', { symbol: 'BTCUSDT', orderId: stopId })).body).toMatchObject({
+      status: 'NEW',
+      isWorking: true,
+      executedQty: '0.00000000',
+    });
+    expect((await publicGet('/api/v3/ticker/bookTicker', { symbol: 'BTCUSDT' })).body).toMatchObject({
+      askPrice: '59300.00000000',
+      askQty: '0.01000000',
+    });
+    expect(sim.balances(creds.apiKey)).toContainEqual({
+      asset: 'BTC',
+      free: '0.99000000',
+      locked: '0.01000000',
+    });
+    expect((await t.get('/api/v3/orderList', { orderListId: id })).body.listOrderStatus).toBe('EXECUTING');
+    sim.trade('BTCUSDT', 'BUY', '0.01', '59300');
+    const filled = await c.event(report(stopId, 'TRADE'));
+    expect(filled.event).toMatchObject({
+      o: 'STOP_LOSS_LIMIT',
+      X: 'FILLED',
+      L: '59300.00000000',
+      m: true,
+      w: false,
+    });
+    await c.event(listStatus(id, 'ALL_DONE'));
+    expect(sim.balances(creds.apiKey)).toEqual(
+      expect.arrayContaining([
+        { asset: 'BTC', free: '0.99000000', locked: '0.00000000' },
+        { asset: 'USDT', free: '10593.00000000', locked: '0.00000000' },
+      ]),
+    );
+    c.ws.close();
+  });
+
+  it('reset wipes order lists and the last traded price; list ids keep increasing', async () => {
+    sim.reset();
+    const t = as(register(sim));
+    const before = await t.oco({ ...EXIT, listClientOrderId: 'before-reset' });
+    sim.print('BTCUSDT', '60500');
+    sim.reset();
+    expect(sim.orderLists()).toEqual([]);
+    expect(sim.orders()).toEqual([]);
+    expect(await t.get('/api/v3/orderList', { orderListId: before.body.orderListId })).toMatchObject({
+      status: 400,
+      body: { code: -2013 },
+    });
+    expect((await t.get('/api/v3/openOrderList')).body).toEqual([]);
+    expect((await publicGet('/api/v3/ticker/price', { symbol: 'BTCUSDT' })).body.price).toBe(
+      '60000.00000000',
+    );
+    // The same client id, after the reset.
+    const after = await t.oco({ ...EXIT, listClientOrderId: 'before-reset' });
+    expect(after.status).toBe(200);
+    expect(after.body.orderListId).toBeGreaterThan(before.body.orderListId);
+  });
+
+  it('offers /sim/print, /sim/orderLists and one-shot faults on POST /api/v3/orderList/oco over HTTP', async () => {
+    sim.reset();
+    const creds = register(sim);
+    const t = as(creds);
+    const post = async (path: string, body: unknown) => {
+      const r = await fetch(`${sim.url}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: r.status, body: (await r.json()) as any };
+    };
+    const get = async (path: string): Promise<unknown> => (await fetch(`${sim.url}${path}`)).json();
+    // The answer lost: the list is made, and its client id finds it.
+    expect(await post('/sim/chaos', { mode: 'drop-response', path: '/api/v3/orderList/oco' })).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    // A single order meanwhile is not hit.
+    expect((await t.order({ ...LIMIT_BUY, newClientOrderId: 'not-hit' })).status).toBe(200);
+    await expect(t.oco({ ...EXIT, listClientOrderId: 'lost-answer' })).rejects.toThrow();
+    expect(await get('/sim/orderLists?listClientOrderId=lost-answer')).toEqual([
+      expect.objectContaining({ apiKey: creds.apiKey, listOrderStatus: 'EXECUTING' }),
+    ]);
+    expect(
+      (await t.get('/api/v3/orderList', { origClientOrderId: 'lost-answer' })).body.listOrderStatus,
+    ).toBe('EXECUTING');
+    // The request lost: no list.
+    sim.chaos({ mode: 'drop-request', path: '/api/v3/orderList/oco' });
+    await expect(t.oco({ ...EXIT, listClientOrderId: 'lost-request' })).rejects.toThrow();
+    expect(sim.orderLists(creds.apiKey).map((l) => l.listClientOrderId)).toEqual(['lost-answer']);
+    expect(sim.requests()).toContainEqual(
+      expect.objectContaining({
+        method: 'POST',
+        path: '/api/v3/orderList/oco',
+        status: 0,
+        apiKey: creds.apiKey,
+      }),
+    );
+    expect((await post('/sim/chaos', { mode: 'error-503', path: '/api/v3/elsewhere' })).status).toBe(400);
+    // A trade printed over HTTP fills the target.
+    expect(await post('/sim/print', { symbol: 'BTCUSDT', price: '61000' })).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(await get(`/sim/orderLists?apiKey=${creds.apiKey}`)).toEqual([
+      expect.objectContaining({
+        listClientOrderId: 'lost-answer',
+        listStatusType: 'ALL_DONE',
+        listOrderStatus: 'ALL_DONE',
+      }),
+    ]);
+    expect(await get('/sim/orders?clientOrderId=not-hit')).toEqual([
+      expect.objectContaining({ status: 'NEW' }),
+    ]);
+    expect((await post('/sim/print', { symbol: 'BTCUSDT' })).status).toBe(400);
+    expect((await publicGet('/api/v3/ticker/price', { symbol: 'BTCUSDT' })).body.price).toBe(
+      '61000.00000000',
+    );
   });
 });

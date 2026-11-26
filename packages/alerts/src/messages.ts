@@ -1,4 +1,11 @@
-import type { LevelType, Pattern, SetupState, ZoneType } from '@cip/contracts';
+import {
+  type LevelType,
+  type Pattern,
+  type SetupState,
+  TESTNET_AUTO_REASON_TEXT,
+  TESTNET_NO_EXIT_TEXT,
+  type ZoneType,
+} from '@cip/contracts';
 import type { EvaluableRule, Found } from './types.js';
 import type { AlertSource } from './sources.js';
 
@@ -71,6 +78,57 @@ function usdShort(usd: string): string {
   return `$${num(n, 0)}`;
 }
 const utc = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+
+/** Every test-network alert ends with the test-network banner's point (TRD-17). */
+const TEST_FUNDS = 'Test network: test funds, no real money.';
+/** A reason's words from one of the contracts' tables, or the reason itself when it is not listed. */
+const said = (table: Readonly<Record<string, string>>, reason: string | null, fallback: string) =>
+  reason !== null && Object.hasOwn(table, reason) ? table[reason]! : fallback;
+/** A sentence continued after a colon: its first letter in lower case. */
+const continued = (sentence: string) => sentence.charAt(0).toLowerCase() + sentence.slice(1);
+
+/** An automatic trade's copy on the test network (ADR 028). */
+function testnetMessage(source: Extract<AlertSource, { kind: 'testnet_auto' }>): {
+  title: string;
+  body: string;
+} {
+  const name = source.instrument.name;
+  const amount = `${source.quantity ?? '?'}${source.price !== null ? ` at ${source.price}` : ''}`;
+  const rest = source.partial ? '; the rest was cancelled' : '';
+  switch (source.event) {
+    case 'placed':
+      return {
+        title: `${name}: automatic test-network buy placed`,
+        body: `A limit buy of ${amount} on the test network, the copy of your automatic practice buy. Once it fills, the test exchange holds its stop and target. ${TEST_FUNDS}`,
+      };
+    case 'filled':
+      return {
+        title: `${name}: automatic test-network buy filled`,
+        body: `Bought ${amount} on average on the test network${rest}. ${TEST_FUNDS}`,
+      };
+    case 'exit_stop':
+    case 'exit_target':
+      return {
+        title: `${name}: automatic test-network ${source.event === 'exit_stop' ? 'stop' : 'target'} reached`,
+        body: `Sold ${amount} on average on the test network${rest}. ${TEST_FUNDS}`,
+      };
+    case 'exit_market':
+      return {
+        title: `${name}: automatic test-network exit sold at market`,
+        body: `The test network refused the exit because its price had already passed the stop or the target, so it sold at market instead: ${amount} on average${rest}. ${TEST_FUNDS}`,
+      };
+    case 'no_exit':
+      return {
+        title: `${name}: automatic test-network buy has no exit`,
+        body: `Bought ${amount} on average on the test network. ${said(TESTNET_NO_EXIT_TEXT, source.reason, 'No exit on the test exchange.')} ${TEST_FUNDS}`,
+      };
+    case 'not_sent':
+      return {
+        title: `${name}: automatic buy not sent to the test network`,
+        body: `Not sent to the test network: ${continued(said(TESTNET_AUTO_REASON_TEXT, source.reason, `${source.reason ?? 'no reason given'}.`))} Your automatic practice buy${source.quantity !== null ? ` of ${amount}` : ''} is on the practice account only. ${TEST_FUNDS}`,
+      };
+  }
+}
 
 /**
  * The alert's title and body. They state facts the platform recorded; setup alerts say their levels
@@ -200,6 +258,8 @@ export function describe(
         title: 'Automatic practice trading paused',
         body: `Today's closed automatic trades come to ${source.result} ${source.asset}, which reaches your daily loss limit. It places nothing more until ${utc(source.until)}. Practice trading: simulated, no real money.`,
       };
+    case 'testnet_auto':
+      return testnetMessage(source);
   }
   return { title: rule.name, body: '' };
 }

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { Histogram, Meter } from '@opentelemetry/api';
 import type { Redis } from 'ioredis';
 import type { Kysely } from 'kysely';
@@ -31,6 +30,7 @@ import {
   type Trade,
 } from '@cip/paper-engine';
 import { MarketView } from './market.js';
+import { fillId, nameId } from './ids.js';
 import type { TestnetDesk } from './testnet/desk.js';
 import { type AccountInfo, type AuditEntry, BrokerStore, type Cursors, LeaseLost } from './store.js';
 
@@ -48,19 +48,7 @@ const STALL_MS = 60_000;
 /** The most a re-take waits for the test-network desk to stop before carrying on (ms). */
 const DESK_STOP_MS = 10_000;
 
-/** A name-based UUID (SHA-1, version 5 layout): the same name always gives the same id, so a replay does too. */
-export function nameId(name: string): string {
-  const h = createHash('sha1').update(name).digest();
-  h[6] = (h[6]! & 0x0f) | 0x50;
-  h[8] = (h[8]! & 0x3f) | 0x80;
-  const x = h.subarray(0, 16).toString('hex');
-  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
-}
-
-/** A fill's id from its order's id and its number on that order. */
-export function fillId(orderId: string, n: number): string {
-  return nameId(`practice-fill:${orderId}:${n}`);
-}
+export { fillId, nameId };
 
 const isEmpty = (o: Outputs) => !o.orders.length && !o.fills.length && !o.ledger.length;
 const streamMs = (id: string) => Number(id.split('-')[0]);
@@ -106,6 +94,8 @@ export class Broker {
   private readonly lease: FencedLease;
   private engine: PaperEngine | null = null;
   private trader: AutoTrader | null = null;
+  /** Each strategy's test-network copy switch (ADR 028), read with the strategies. */
+  private testnetOn = new Map<string, boolean>();
   private settings: PracticeSettings | null = null;
   /** The configuration this engine run journalled last (JSON), and one waiting for its commit. */
   private journalled: string | null = null;
@@ -298,6 +288,7 @@ export class Broker {
     const trader = new AutoTrader(engine, { nameId });
     const auto = await this.store.autoSnapshot(info, this.now());
     trader.load(auto);
+    this.testnetOn = await this.store.testnetSwitches();
     const config = this.config();
     await this.store.journalLoad(epoch, { kind: 'load', accounts, orders, auto, config });
     this.journalled = JSON.stringify(config);
@@ -502,6 +493,8 @@ export class Broker {
     this.setupsCursor = id;
     const trader = this.trader!;
     const setup = f['type'] === 'setup' ? this.parseSetup(f['data'], id) : null;
+    // The desk cancels a test-network buy whose setup ended, whatever its practice buy did (ADR 028).
+    if (setup?.to === 'resolved') this.tellDesk(() => this.o.testnet?.setupResolved(setup.id));
     if (!setup || !trader.wants(setup)) {
       this.dirtySetups = id;
       return;
@@ -523,7 +516,12 @@ export class Broker {
       auto.outputs,
       { setups: id },
       [],
-      { submittedAt: null, auto, setupAt: auto.orders.length ? streamMs(id) : null },
+      {
+        submittedAt: null,
+        auto,
+        setupAt: auto.orders.length ? streamMs(id) : null,
+        livePrice: ctx.book?.asks[0]?.[0] ?? null,
+      },
     );
   }
 
@@ -597,6 +595,7 @@ export class Broker {
         const loaded = strategy.accountId ? await this.ensureAccount(engine, strategy.accountId) : null;
         const at = this.now();
         const stop = type === 'stop_auto';
+        this.testnetOn = await this.store.testnetSwitches();
         config = this.config();
         auto = trader.setStrategy(strategy, stop, at);
         outputs = auto.outputs;
@@ -620,6 +619,18 @@ export class Broker {
       { submittedAt: input.kind === 'strategy' ? null : streamMs(id), auto },
     );
     this.commandsCursor = id;
+  }
+
+  /**
+   * A notice to the test-network desk. It never waits, and a failure is only logged: the desk's
+   * venue and connections can never hold up or break a practice input (ADR 028).
+   */
+  private tellDesk(notice: () => void): void {
+    try {
+      notice();
+    } catch (err) {
+      this.o.log.warn({ err }, 'the test-network desk refused a notice');
+    }
   }
 
   /** The rules and fees the engine reads now. */
@@ -664,10 +675,18 @@ export class Broker {
       auto: AutoResult | null;
       /** When the setup transition was appended, for an input that placed automatic orders (NFR-17). */
       setupAt?: number | null;
+      /** The live market's best ask the setup was decided on: the test-network copy's reference. */
+      livePrice?: string | null;
     },
   ): Promise<void> {
     const engine = this.engine!;
     const auto = o.auto;
+    // Placed buys whose user has the test-network copy on are handed to the desk (ADR 028): marked
+    // pending in this same transaction, so a crash cannot lose one or make two.
+    const handoff = new Map<string, string>();
+    if (o.livePrice)
+      for (const d of auto?.decisions ?? [])
+        if (d.outcome === 'placed' && this.testnetOn.get(d.strategyId)) handoff.set(d.id, o.livePrice);
     const placedBy = new Map(
       (auto?.decisions ?? []).filter((d) => d.outcome === 'placed').map((d) => [d.orderId, d]),
     );
@@ -754,6 +773,7 @@ export class Broker {
             days: auto.days,
             pauses: auto.pauses,
             lines: autoDigestLines(auto),
+            ...(handoff.size ? { testnet: handoff } : {}),
           }
         : null,
       now: this.now(),
@@ -766,14 +786,21 @@ export class Broker {
       outputs,
       resets.map((r) => r.accountId),
       auto,
+      handoff,
     );
     if (o.submittedAt !== null) this.latency?.record(Math.max(0, this.now() - o.submittedAt));
     const setupAt = o.setupAt ?? null;
     if (setupAt !== null) this.autoLatency?.record(Math.max(0, this.now() - setupAt));
+    if (handoff.size) this.tellDesk(() => this.o.testnet?.autoPending([...handoff.keys()], setupAt));
   }
 
   /** Tells each owner what changed: orders, fills, balances and automatic trading, on `practice:events`. */
-  private async publish(outputs: Outputs, resetAccounts: string[], auto: AutoResult | null): Promise<void> {
+  private async publish(
+    outputs: Outputs,
+    resetAccounts: string[],
+    auto: AutoResult | null,
+    handoff?: ReadonlyMap<string, string>,
+  ): Promise<void> {
     const orderIds = [
       ...new Set([...outputs.orders.map((o) => o.id), ...outputs.fills.map((f) => f.orderId)]),
     ];
@@ -852,6 +879,10 @@ export class Broker {
         order: d.orderId ? autoOrderOf(d.orderId, trees) : null,
         strategyVersion: d.strategyVersion,
         decidedAt: d.decidedAt,
+        testnet:
+          handoff?.has(d.id) === true
+            ? { state: 'pending', reason: null, orderId: null, priceGapPct: null }
+            : null,
       };
       automatic(d.userId, { event: 'decision', decision });
     }

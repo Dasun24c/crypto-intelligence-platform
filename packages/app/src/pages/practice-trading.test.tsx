@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type AlertRule,
+  AUTO_TESTNET_UNAVAILABLE_TEXT,
   type AutoDecision,
   channels,
   DEFAULT_AUTO_RULES,
@@ -12,6 +13,8 @@ import {
   type PracticeFill,
   type PracticeOrder,
   type PracticeStrategy,
+  TESTNET_AUTO_REASON_TEXT,
+  TESTNET_BANNER,
 } from '@cip/contracts';
 import { AUTO_TRADE_ALERTS } from '../lib/alert-rules.js';
 import { BTC_BINANCE, BTC_COINBASE, ticker, USDT_COINBASE } from '../test/fixtures.js';
@@ -95,6 +98,7 @@ const STRATEGY: PracticeStrategy = {
   pausedUntil: null,
   updatedAt: null,
   today: { orders: 0, result: '0', asset: 'USDT' },
+  testnet: { enabled: false, available: false, unavailableReason: 'automatic_off' },
 };
 
 /** One of the user's alert rules, as `GET /alerts/rules` lists it. */
@@ -430,21 +434,24 @@ describe('Practice Trading (Phase 14)', () => {
   });
 });
 
+/** One of automatic trading's decisions, as `GET /practice/automatic/decisions` lists it. */
+const decision = (n: number, extra: Partial<AutoDecision> = {}): AutoDecision => ({
+  id: id(700 + n),
+  setupId: id(800 + n),
+  instrumentId: BTC_BINANCE.id,
+  pattern: 'htf_order_block',
+  outcome: 'skipped',
+  reason: 'score',
+  orderId: null,
+  order: null,
+  strategyVersion: 1,
+  decidedAt: T + n,
+  testnet: null,
+  ...extra,
+});
+
 describe('Automatic practice trading (Phase 16)', () => {
   const card = () => within(screen.getByRole('region', { name: 'Automatic trading (simulated)' }));
-  const decision = (n: number, extra: Partial<AutoDecision> = {}): AutoDecision => ({
-    id: id(700 + n),
-    setupId: id(800 + n),
-    instrumentId: BTC_BINANCE.id,
-    pattern: 'htf_order_block',
-    outcome: 'skipped',
-    reason: 'score',
-    orderId: null,
-    order: null,
-    strategyVersion: 1,
-    decidedAt: T + n,
-    ...extra,
-  });
 
   it('switches on only after the user confirms the saved rules, and says it is simulated (16.9)', async () => {
     const { find } = api({
@@ -511,6 +518,8 @@ describe('Automatic practice trading (Phase 16)', () => {
         condition: { kind: 'practice_exit', on: ['target'] },
       },
       AUTO_TRADE_ALERTS[3],
+      // Since Phase 17 (ADR 028): its automatic trades on the test network too.
+      AUTO_TRADE_ALERTS[4],
     ]);
     expect(screen.getByText('You will be notified of each automatic buy and sale.')).toBeTruthy();
     // Notified of everything: switching on offers nothing more and makes no rule.
@@ -718,6 +727,8 @@ describe('Automatic practice trading (Phase 16)', () => {
     expect(log.getByText(/The order checks refused it/)).toBeTruthy();
     expect(log.getByText('Buy 0.5 at 99, stop 97, target 105')).toBeTruthy();
     expect(log.getByText('Matched your rules.')).toBeTruthy();
+    // No decision has a copy on the test network: no column for it.
+    expect(log.queryByRole('columnheader', { name: 'Test network' })).toBeNull();
     const u = userEvent.setup();
     await u.click(c.getByRole('button', { name: 'Show older decisions' }));
     await waitFor(() => expect(log.getByText('You stopped automatic trading.')).toBeTruthy());
@@ -753,5 +764,282 @@ describe('Automatic practice trading (Phase 16)', () => {
     });
     await waitFor(() => expect(c.getByText(/1 automatic buy placed/)).toBeTruthy());
     expect(screen.getByText('Automatic practice buy placed on BTC/USDT. Simulated.')).toBeTruthy();
+
+    // The same decision, told again once its copy on the test network was sent, or not (ADR 028).
+    const placed = decision(9, {
+      outcome: 'placed',
+      reason: null,
+      orderId: id(40),
+      order: { quantity: '1', limitPrice: '99', stop: '97', target: '105' },
+    });
+    server.push(channels.practice, 'practice.automatic', {
+      event: 'decision',
+      decision: { ...placed, testnet: { state: 'sent', reason: null, orderId: id(41), priceGapPct: '0.01' } },
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText('Automatic buy on BTC/USDT also sent to the test network. Test funds.'),
+      ).toBeTruthy(),
+    );
+    server.push(channels.practice, 'practice.automatic', {
+      event: 'decision',
+      decision: {
+        ...placed,
+        testnet: { state: 'not_sent', reason: 'balance', orderId: null, priceGapPct: null },
+      },
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          `Automatic buy on BTC/USDT not sent to the test network: ${TESTNET_AUTO_REASON_TEXT.balance}`,
+        ),
+      ).toBeTruthy(),
+    );
+  });
+});
+
+describe('Automatic trading on the test network (Phase 17)', () => {
+  const card = () => within(screen.getByRole('region', { name: 'Automatic trading (simulated)' }));
+  const toggle = () => card().getByRole<HTMLButtonElement>('switch', { name: 'Also on the test network' });
+  const confirmName = 'Switch on automatic trading on the test network';
+  const available = { enabled: false, available: true, unavailableReason: null } as const;
+
+  it('shows the second switch under the test-network banner, disabled with why until it can be on (17.10)', async () => {
+    api();
+    await practicePage();
+    const c = await waitFor(() => card());
+    const second = await c.findByRole<HTMLButtonElement>('switch', {
+      name: 'Also on the test network',
+      description: AUTO_TESTNET_UNAVAILABLE_TEXT.automatic_off,
+    });
+    expect(second.disabled).toBe(true);
+    expect(second.getAttribute('aria-checked')).toBe('false');
+    // Its own banner, the test network's; the card keeps the practice one, and one Off: its own.
+    expect(
+      within(second.closest<HTMLElement>('[data-auto-testnet]')!).getByText(TESTNET_BANNER),
+    ).toBeTruthy();
+    expect(c.getByText(PRACTICE_BANNER)).toBeTruthy();
+    expect(c.getAllByText('Off')).toHaveLength(1);
+  });
+
+  it('switches on from the keyboard after its confirmation, naming the version it read; off at once (17.10)', async () => {
+    let copy: PracticeStrategy['testnet'] = available;
+    let version = 3;
+    const current = () => ({ ...STRATEGY, enabled: true, version, testnet: copy });
+    const { find } = api({
+      extra: {
+        'GET /api/v1/practice/automatic': () => current(),
+        'POST /api/v1/practice/automatic/testnet/on': () => {
+          copy = { ...copy, enabled: true };
+          version += 1;
+          return current();
+        },
+        'POST /api/v1/practice/automatic/testnet/off': () => {
+          copy = { ...copy, enabled: false };
+          version += 1;
+          return current();
+        },
+      },
+    });
+    await practicePage();
+    await waitFor(() => expect(toggle().disabled).toBe(false));
+    const u = userEvent.setup();
+
+    // Space on the switch asks first; Escape goes back to the switch, and nothing was sent.
+    toggle().focus();
+    await u.keyboard(' ');
+    const confirm = within(card().getByRole('group', { name: confirmName }));
+    expect(
+      confirm.getByText(
+        /Each automatic practice buy is then also placed on Binance's test network, with test funds: the same limit buy at the setup's entry, for about 10 USDT\./,
+      ),
+    ).toBeTruthy();
+    expect(confirm.getByText(/Once it fills, the test exchange holds its stop and target/)).toBeTruthy();
+    expect(confirm.getByText(/Switching it off stops new buys only/)).toBeTruthy();
+    await u.tab();
+    expect(document.activeElement).toBe(
+      confirm.getByRole('button', { name: 'Switch on for the test network' }),
+    );
+    await u.keyboard('{Escape}');
+    expect(card().queryByRole('group', { name: confirmName })).toBeNull();
+    expect(document.activeElement).toBe(toggle());
+    expect(find('POST', '/api/v1/practice/automatic/testnet/on')).toHaveLength(0);
+
+    // Space, Tab, Enter: on, for the version it read.
+    await u.keyboard(' ');
+    await u.tab();
+    await u.keyboard('{Enter}');
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('true'));
+    expect(find('POST', '/api/v1/practice/automatic/testnet/on')[0]!.body).toEqual({ version: 3 });
+    expect(
+      screen.getByText(
+        'Automatic trading on the test network is on. Each automatic practice buy is also placed there, with test funds.',
+      ),
+    ).toBeTruthy();
+    // The practice switch keeps its On; the stop button says it stops on the test network too.
+    expect(card().getAllByText('On')).toHaveLength(1);
+    await u.click(card().getByRole('button', { name: 'Stop and cancel its orders' }));
+    expect(
+      within(card().getByRole('group', { name: 'Stop automatic practice trading' })).getByText(
+        /It stops on the test network too: the switch goes off, and its orders there are cancelled, exits included\./,
+      ),
+    ).toBeTruthy();
+    await u.click(card().getByRole('button', { name: 'Keep it running' }));
+
+    // Off at once, without a confirmation.
+    await u.click(toggle());
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('false'));
+    expect(find('POST', '/api/v1/practice/automatic/testnet/off')).toHaveLength(1);
+    expect(
+      screen.getByText(
+        'Automatic trading on the test network is off. Buys already sent, and their exits, stay.',
+      ),
+    ).toBeTruthy();
+  });
+
+  it('left on while automatic trading is off: says nothing is sent, and switching automatic trading on names it', async () => {
+    api({
+      extra: {
+        'GET /api/v1/practice/automatic': {
+          ...STRATEGY,
+          testnet: { enabled: true, available: false, unavailableReason: 'automatic_off' },
+        },
+      },
+    });
+    await practicePage();
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('true'));
+    // Still on, so it can be switched off.
+    const note = `Nothing is sent to the test network for now. ${AUTO_TESTNET_UNAVAILABLE_TEXT.automatic_off}`;
+    expect(
+      card().getByRole<HTMLButtonElement>('switch', { name: 'Also on the test network', description: note })
+        .disabled,
+    ).toBe(false);
+    const u = userEvent.setup();
+    await u.click(card().getByRole('switch', { name: 'Automatic practice trading' }));
+    expect(
+      within(card().getByRole('group', { name: 'Switch on automatic practice trading' })).getByText(
+        /“Also on the test network” is on: each buy is also placed on Binance’s test network, with test funds\./,
+      ),
+    ).toBeTruthy();
+  });
+
+  it('stops on the test network too: the stop button switches the copy off and cancels its orders (17.6)', async () => {
+    const on = { enabled: true, available: true, unavailableReason: null } as const;
+    const { find } = api({
+      extra: {
+        'GET /api/v1/practice/automatic': { ...STRATEGY, enabled: true, version: 6, testnet: on },
+        'POST /api/v1/practice/automatic/stop': {
+          ...STRATEGY,
+          version: 7,
+          testnet: { enabled: false, available: false, unavailableReason: 'automatic_off' },
+        },
+      },
+    });
+    await practicePage();
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('true'));
+    const u = userEvent.setup();
+    await u.click(card().getByRole('button', { name: 'Stop and cancel its orders' }));
+    await u.click(card().getByRole('button', { name: 'Stop it' }));
+    const title = await card().findByText('Stopped');
+    expect(title.parentElement!.textContent).toContain(
+      'On the test network too: it is off, and its orders there are cancelled. What they bought stays in your test balance.',
+    );
+    expect(find('POST', '/api/v1/practice/automatic/stop')).toHaveLength(1);
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('false'));
+  });
+
+  it('reads the rules again and says they changed on a 409; waits for unsaved rules to be saved', async () => {
+    let version = 3;
+    const { find } = api({
+      extra: {
+        'GET /api/v1/practice/automatic': () => ({ ...STRATEGY, enabled: true, version, testnet: available }),
+        'POST /api/v1/practice/automatic/testnet/on': () => {
+          version = 4;
+          return json(409, {
+            type: 'about:blank',
+            title: 'Conflict',
+            status: 409,
+            code: 'CONFLICT',
+            detail: 'stale',
+          });
+        },
+      },
+    });
+    await practicePage();
+    await waitFor(() => expect(toggle().disabled).toBe(false));
+    const u = userEvent.setup();
+    await u.click(toggle());
+    await u.click(card().getByRole('button', { name: 'Switch on for the test network' }));
+    const title = await card().findByText('The rules changed');
+    expect(title.parentElement!.textContent).toContain('has been loaded again');
+    expect(find('POST', '/api/v1/practice/automatic/testnet/on')[0]!.body).toEqual({ version: 3 });
+    // Read again: the card shows version 4's rules, and the switch is still off.
+    await waitFor(() => expect(find('GET', '/api/v1/practice/automatic').length).toBeGreaterThan(1));
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+
+    // Unsaved changes to the rules: it is switched on only for the rules saved.
+    await u.click(card().getByLabelText('Double liquidity trap'));
+    const blocked = 'Save or undo your changes to switch it on.';
+    expect(
+      card().getByRole<HTMLButtonElement>('switch', {
+        name: 'Also on the test network',
+        description: blocked,
+      }).disabled,
+    ).toBe(true);
+  });
+
+  it('says in the decision log whether each placed buy went to the test network, and its price gap (17.1)', async () => {
+    const order = { quantity: '0.5', limitPrice: '99', stop: '97', target: '105' };
+    api({
+      extra: {
+        'GET /api/v1/practice/automatic': {
+          ...STRATEGY,
+          enabled: true,
+          version: 2,
+          testnet: { enabled: true, available: true, unavailableReason: null },
+        },
+        'GET /api/v1/practice/automatic/decisions': {
+          items: [
+            decision(5, {
+              outcome: 'placed',
+              reason: null,
+              orderId: id(35),
+              order,
+              testnet: { state: 'pending', reason: null, orderId: null, priceGapPct: null },
+            }),
+            decision(4, {
+              outcome: 'placed',
+              reason: null,
+              orderId: id(34),
+              order,
+              testnet: { state: 'sent', reason: null, orderId: id(60), priceGapPct: '-0.0123' },
+            }),
+            decision(3, {
+              outcome: 'placed',
+              reason: null,
+              orderId: id(33),
+              order,
+              testnet: { state: 'not_sent', reason: 'price_gap', orderId: null, priceGapPct: '1.4' },
+            }),
+            decision(2, { outcome: 'skipped', reason: 'score' }),
+          ],
+          nextCursor: null,
+        },
+      },
+    });
+    await practicePage();
+    const c = await waitFor(() => card());
+    const log = within(await c.findByRole('table', { name: 'Automatic trading decisions, newest first' }));
+    expect(log.getByRole('columnheader', { name: 'Test network' })).toBeTruthy();
+    expect(log.getByText('Waiting to be sent to the test network')).toBeTruthy();
+    expect(log.getByRole('link', { name: 'Also sent to the test network' }).getAttribute('href')).toBe(
+      '/practice/test-network',
+    );
+    expect(log.getByText('Price gap 0.01 %')).toBeTruthy();
+    expect(log.getByText(`Not sent to the test network: ${TESTNET_AUTO_REASON_TEXT.price_gap}`)).toBeTruthy();
+    expect(log.getByText('Price gap 1.4 %')).toBeTruthy();
+    // A skipped setup made no buy, so no copy either.
+    const skipped = document.querySelector<HTMLElement>('tr[data-decision="skipped"]')!;
+    expect(within(skipped).getAllByText('—')).toHaveLength(2);
   });
 });

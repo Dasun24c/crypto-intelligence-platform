@@ -220,6 +220,79 @@ export const TESTNET_REFUSAL_TEXT: Readonly<Record<TestnetRefusalReason, string>
   rate_limited: 'The test network’s request limits were reached; try again in a moment.',
 };
 
+/**
+ * Why an automatic buy was not copied to the test network (ADR 028): too late, its setup ended, the
+ * copy was switched off, the gap between the test network's price and the live market's, or the
+ * free test balance; or one of the order's own refusal reasons. ADR 028 gives the order they are
+ * checked in.
+ */
+export const TESTNET_AUTO_REASONS = [
+  'too_late',
+  'setup_ended',
+  'switched_off',
+  'price_gap',
+  'balance',
+  ...TESTNET_REFUSAL_REASONS,
+] as const;
+export const TestnetAutoReasonSchema = z.enum(TESTNET_AUTO_REASONS);
+export type TestnetAutoReason = z.infer<typeof TestnetAutoReasonSchema>;
+
+export const TESTNET_AUTO_REASON_TEXT: Readonly<Record<TestnetAutoReason, string>> = {
+  ...TESTNET_REFUSAL_TEXT,
+  too_late: 'Too late: the platform took it up more than two minutes after the setup was confirmed.',
+  setup_ended: 'The setup ended before the buy could be sent.',
+  switched_off: 'The test-network copy was switched off.',
+  price_gap: 'The test network’s price was more than 1 % from the live market’s.',
+  balance: 'Not enough free test USDT for the buy and its fee.',
+};
+
+/** The most the test network's price may differ from the live market's for an automatic buy, in %. */
+export const TESTNET_AUTO_MAX_GAP_PCT = 1;
+
+/** Why an automatic buy that bought something has no exit on the test exchange (ADR 028). */
+export const TESTNET_NO_EXIT_REASONS = ['stopped', 'kill_switch', 'refused', 'too_small'] as const;
+export const TestnetNoExitReasonSchema = z.enum(TESTNET_NO_EXIT_REASONS);
+export type TestnetNoExitReason = z.infer<typeof TestnetNoExitReasonSchema>;
+
+export const TESTNET_NO_EXIT_TEXT: Readonly<Record<TestnetNoExitReason, string>> = {
+  stopped: 'No exit: automatic trading was stopped. What was bought stays in your test balance.',
+  kill_switch: 'No exit: an admin stopped test-network orders. What was bought stays in your test balance.',
+  refused: 'No exit: the test network refused it. What was bought stays in your test balance.',
+  too_small: 'No exit: too little was bought to sell on the test network.',
+};
+
+export const TESTNET_ORDER_TYPES = ['market', 'limit', 'stop_loss', 'limit_maker'] as const;
+/** `manual`: placed on the page. `auto`: the copy of an automatic practice buy, or its exit (ADR 028). */
+export const TESTNET_ORDER_SOURCES = ['manual', 'auto'] as const;
+/** An automatic buy is the `entry`; its exit's legs are a stop and a target, or a market sell. */
+export const TESTNET_ORDER_ROLES = ['entry', 'exit_stop', 'exit_target', 'exit_market'] as const;
+export const TESTNET_LIST_STATUSES = [
+  'new',
+  'sending',
+  'unknown',
+  'open',
+  'done',
+  'cancelled',
+  'rejected',
+  'not_placed',
+  'reset',
+] as const;
+export const TestnetListStatusSchema = z.enum(TESTNET_LIST_STATUSES);
+export type TestnetListStatus = z.infer<typeof TestnetListStatusSchema>;
+
+/** An automatic buy's exit: one order list on the test exchange, its stop and its target. */
+export const TestnetExitSchema = z.object({
+  listId: UuidSchema,
+  status: TestnetListStatusSchema,
+  quantity: DecimalSchema,
+  stopPrice: DecimalSchema,
+  targetPrice: DecimalSchema,
+  /** Which half sold, once it is done. */
+  soldBy: z.enum(['stop', 'target']).nullable(),
+  venueError: z.string().nullable(),
+});
+export type TestnetExit = z.infer<typeof TestnetExitSchema>;
+
 const PositiveDecimalSchema = DecimalSchema.refine((v) => Number(v) > 0, 'must be above zero');
 
 /**
@@ -267,9 +340,11 @@ export const TestnetOrderSchema = z.object({
   clientOrderId: z.string(),
   symbol: z.string(),
   side: OrderSideSchema,
-  type: z.enum(['market', 'limit']),
+  type: z.enum(TESTNET_ORDER_TYPES),
   quantity: DecimalSchema,
   limitPrice: DecimalSchema.nullable(),
+  /** A stop leg's trigger price. */
+  stopPrice: DecimalSchema.nullable().default(null),
   /** The value the limits were checked against, in USDT. */
   valueEstimate: DecimalSchema.nullable(),
   status: TestnetOrderStatusSchema,
@@ -288,6 +363,16 @@ export const TestnetOrderSchema = z.object({
   createdAt: TsSchema,
   sentAt: TsSchema.nullable(),
   updatedAt: TsSchema,
+  /** ADR 028: who made it; an automatic one's setup, decision and part, and an exit leg's list. */
+  source: z.enum(TESTNET_ORDER_SOURCES).default('manual'),
+  setupId: UuidSchema.nullable().default(null),
+  decisionId: UuidSchema.nullable().default(null),
+  role: z.enum(TESTNET_ORDER_ROLES).default('entry'),
+  orderListId: UuidSchema.nullable().default(null),
+  /** An automatic buy's exit, once it has one. */
+  exit: TestnetExitSchema.nullable().default(null),
+  /** Why an automatic buy that bought something has no exit. */
+  noExit: TestnetNoExitReasonSchema.nullable().default(null),
 });
 export type TestnetOrder = z.infer<typeof TestnetOrderSchema>;
 

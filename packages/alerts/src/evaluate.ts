@@ -103,8 +103,11 @@ export class AlertEvaluator {
     const out: { rule: EvaluableRule; match: AlertMatch }[] = [];
     for (const rule of rules) {
       if (SOURCE_OF[rule.condition.kind] !== source.kind || !inScope(rule, source)) continue;
-      // A practice order, or automatic practice trading, concerns its owner alone.
-      if ((source.kind === 'practice' || source.kind === 'practice_pause') && rule.ownerId !== source.userId)
+      // A practice order, automatic practice trading or its test-network copy concerns its owner alone.
+      if (
+        (source.kind === 'practice' || source.kind === 'practice_pause' || source.kind === 'testnet_auto') &&
+        rule.ownerId !== source.userId
+      )
         continue;
       const found = this.find(rule, source);
       if (!found) continue;
@@ -333,6 +336,29 @@ export class AlertEvaluator {
           subject: source.userId,
           refs: { until: source.until },
           facts: { result: source.result, asset: source.asset },
+        };
+      }
+      case 'testnet_auto_order': {
+        if (source.kind !== 'testnet_auto') return null;
+        // Once per order and outcome (per decision when it was not sent). The cooldown counts per
+        // outcome too, so it never hides a trade's fill or exit behind the alert of its buy.
+        const occurrence = `${source.orderId ?? source.decisionId}:${source.event}`;
+        return {
+          dedupeKey: `testnet-auto:${occurrence}`,
+          subject: occurrence,
+          refs: {
+            instrumentId: source.instrument.id,
+            event: source.event,
+            testnetOrderId: source.orderId,
+            decisionId: source.decisionId,
+            setupId: source.setupId,
+            ...(source.reason ? { reason: source.reason } : {}),
+          },
+          facts: {
+            event: source.event,
+            ...(source.quantity !== null ? { quantity: source.quantity } : {}),
+            ...(source.price !== null ? { price: source.price } : {}),
+          },
         };
       }
     }

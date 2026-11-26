@@ -7,6 +7,7 @@ import {
   PRACTICE_EVENTS_STREAM,
   type PracticeOrder,
   type SetupTransitionMessage,
+  type TestnetOrder,
 } from '@cip/contracts';
 import { createDb } from '@cip/db';
 import { createLogger } from '@cip/observability';
@@ -518,5 +519,95 @@ describe('alert evaluation in the analyzer (ADR 020)', () => {
     expect((await fired(pausedRule)).map((e) => [e.dedupe_key, e.title])).toEqual([
       [`practice-pause:${userId}:${until}`, 'Automatic practice trading paused'],
     ]);
+  });
+
+  it('tells owners each step of their automatic trades on the test network, once each (ADR 028)', async () => {
+    const tn = await addRule({ kind: 'testnet_auto_order' }, { cooldownSec: 300 });
+    await start();
+    const buyId = randomUUID();
+    const decisionId = randomUUID();
+    const order = (over: Partial<TestnetOrder> = {}): TestnetOrder => ({
+      id: buyId,
+      clientOrderId: buyId,
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      type: 'limit',
+      quantity: '0.00016',
+      limitPrice: '59200',
+      stopPrice: null,
+      valueEstimate: '9.472',
+      status: 'open',
+      refusalReason: null,
+      venueError: null,
+      venueOrderId: '7001',
+      venueStatus: 'NEW',
+      executedQuantity: '0',
+      cumulativeQuote: '0',
+      averagePrice: null,
+      cancelRequested: false,
+      check: null,
+      createdAt: clock,
+      sentAt: clock,
+      updatedAt: clock,
+      source: 'auto',
+      setupId: randomUUID(),
+      decisionId,
+      role: 'entry',
+      orderListId: null,
+      exit: null,
+      noExit: null,
+      ...over,
+    });
+    const publish = (user: string, type: string, data: unknown) =>
+      redis.xadd(PRACTICE_EVENTS_STREAM, '*', 'type', type, 'user', user, 'data', JSON.stringify(data));
+    const filled = { status: 'filled' as const, executedQuantity: '0.00016', averagePrice: '59180' };
+    await publish(userId, 'testnet.order', { order: order({ status: 'sending' }) }); // not placed yet
+    await publish(userId, 'testnet.order', { order: order() });
+    await publish(userId, 'testnet.order', { order: order(filled) });
+    await publish(userId, 'testnet.order', { order: order(filled) }); // read again: nothing new
+    const stopLeg = randomUUID();
+    await publish(userId, 'testnet.order', {
+      order: order({
+        ...filled,
+        id: stopLeg,
+        side: 'sell',
+        type: 'stop_loss',
+        limitPrice: null,
+        stopPrice: '58000',
+        executedQuantity: '0.00015',
+        averagePrice: '57990',
+        role: 'exit_stop',
+        orderListId: randomUUID(),
+      }),
+    });
+    await publish(userId, 'testnet.order', {
+      order: order({ ...filled, id: randomUUID(), source: 'manual' }),
+    });
+    await publish(randomUUID(), 'testnet.order', { order: order({ ...filled, id: randomUUID() }) });
+    const notSent = {
+      id: randomUUID(),
+      setupId: randomUUID(),
+      instrumentId: BTC,
+      pattern: 'htf_order_block',
+      outcome: 'placed',
+      reason: null,
+      orderId: randomUUID(),
+      order: { quantity: '0.000168', limitPrice: '59200', stop: '58000', target: '61000' },
+      strategyVersion: 3,
+      decidedAt: clock,
+      testnet: { state: 'not_sent', reason: 'kill_switch', orderId: null, priceGapPct: '0.02' },
+    };
+    await publish(userId, 'practice.automatic', { event: 'decision', decision: notSent });
+    await tick();
+
+    // Every step fired, within the rule's cooldown: it counts per step.
+    expect((await fired(tn)).map((e) => `${e.dedupe_key} ${e.title}`).sort()).toEqual(
+      [
+        `testnet-auto:${buyId}:placed BTC · Binance BTC/USDT: automatic test-network buy placed`,
+        `testnet-auto:${buyId}:filled BTC · Binance BTC/USDT: automatic test-network buy filled`,
+        `testnet-auto:${stopLeg}:exit_stop BTC · Binance BTC/USDT: automatic test-network stop reached`,
+        `testnet-auto:${notSent.id}:not_sent BTC · Binance BTC/USDT: automatic buy not sent to the test network`,
+      ].sort(),
+    );
   });
 });

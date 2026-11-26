@@ -2,16 +2,20 @@ import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AUTO_TESTNET_UNAVAILABLE_TEXT,
   channels,
+  DEFAULT_AUTO_RULES,
   DEFAULT_TESTNET_LIMITS,
   PRACTICE_BANNER,
+  type PracticeStrategy,
   TESTNET_BANNER,
+  TESTNET_NO_EXIT_TEXT,
   type TestnetAccount,
   type TestnetKey,
   type TestnetOrder,
   type TestnetOverview,
 } from '@cip/contracts';
-import { type ApiRequest, json, mockApi, renderApp, signedIn } from '../test/harness.js';
+import { type ApiRequest, json, mockApi, problem, renderApp, signedIn } from '../test/harness.js';
 
 afterEach(() => {
   cleanup();
@@ -97,7 +101,28 @@ function order(n: number, extra: Partial<TestnetOrder> = {}): TestnetOrder {
     createdAt: T + n,
     sentAt: T + n,
     updatedAt: T + n,
+    stopPrice: null,
+    source: 'manual',
+    setupId: null,
+    decisionId: null,
+    role: 'entry',
+    orderListId: null,
+    exit: null,
+    noExit: null,
     ...extra,
+  };
+}
+
+/** The user's automatic trading (Phase 16), with the test-network copy (Phase 17) off but available. */
+function strategy(testnet: Partial<PracticeStrategy['testnet']> = {}, version = 3): PracticeStrategy {
+  return {
+    enabled: true,
+    rules: DEFAULT_AUTO_RULES,
+    version,
+    pausedUntil: null,
+    updatedAt: T,
+    today: { orders: 0, result: '0', asset: 'USDT' },
+    testnet: { enabled: false, available: true, unavailableReason: null, ...testnet },
   };
 }
 
@@ -119,10 +144,12 @@ function api(o: {
   overview: () => TestnetOverview;
   open?: TestnetOrder[];
   all?: TestnetOrder[];
+  strategy?: () => PracticeStrategy;
   extra?: Record<string, unknown>;
 }) {
   return mockApi({
     'GET /api/v1/instruments': [],
+    'GET /api/v1/practice/automatic': () => (o.strategy ?? (() => strategy()))(),
     'GET /api/v1/testnet': () => o.overview(),
     'GET /api/v1/testnet/account': ACCOUNT,
     'GET /api/v1/testnet/pairs': PAIRS,
@@ -390,5 +417,276 @@ describe('Practice Trading → Binance test network (Phase 15)', () => {
     expect(find('PUT', '/api/v1/admin/settings/testnet')[0]!.body).toEqual({
       limits: { ...DEFAULT_TESTNET_LIMITS, maxOrderValue: '250' },
     });
+  });
+});
+
+describe('Automatic trading on the test network (Phase 17)', () => {
+  const autoCard = () =>
+    within(screen.getByRole('region', { name: 'Automatic trading on the test network' }));
+  const toggle = () =>
+    autoCard().getByRole<HTMLButtonElement>('switch', { name: 'Also on the test network' });
+  const SETUP_ID = '019a7600-0000-7000-8000-0000000000aa';
+  /** A row of one of the order tables. */
+  const row = (table: string, o: TestnetOrder) =>
+    within(
+      screen.getByRole('table', { name: table }).querySelector<HTMLElement>(`tr[data-order-id="${o.id}"]`)!,
+    );
+
+  it('has its switch near the top, disabled with why until the key is verified, then on after its confirmation and off (17.10)', async () => {
+    let current: TestnetKey | null = key('created');
+    let copy: PracticeStrategy['testnet'] = { enabled: false, available: false, unavailableReason: 'no_key' };
+    let version = 3;
+    const ready = () =>
+      current?.status === 'verified' && copy.unavailableReason === 'no_key'
+        ? { ...copy, available: true, unavailableReason: null }
+        : copy;
+    const { find } = api({
+      overview: () => overview(current),
+      strategy: () => strategy(ready(), version),
+      extra: {
+        'PUT /api/v1/testnet/key/api-key': () => {
+          current = key('verified');
+          return current;
+        },
+        'POST /api/v1/practice/automatic/testnet/on': () => {
+          copy = { enabled: true, available: true, unavailableReason: null };
+          version += 1;
+          return strategy(copy, version);
+        },
+        'POST /api/v1/practice/automatic/testnet/off': () => {
+          copy = { enabled: false, available: true, unavailableReason: null };
+          version += 1;
+          return strategy(copy, version);
+        },
+      },
+    });
+    await page();
+    const card = await waitFor(() => autoCard());
+    // Under the page's banner, above the key: the page's one banner covers it, never the practice one.
+    expect(screen.getAllByText(TESTNET_BANNER).length).toBe(1);
+    expect(screen.queryByText(PRACTICE_BANNER)).toBeNull();
+    const keyCard = screen.getByRole('region', { name: 'Your test-network key' });
+    expect(
+      screen
+        .getByRole('heading', { name: 'Automatic trading on the test network' })
+        .compareDocumentPosition(keyCard) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      await card.findByRole('switch', {
+        name: 'Also on the test network',
+        description: AUTO_TESTNET_UNAVAILABLE_TEXT.no_key,
+      }),
+    ).toHaveProperty('disabled', true);
+    expect(card.getByText('Off')).toBeTruthy();
+
+    // Once the key is verified, it is read again and can be switched on.
+    const u = userEvent.setup();
+    await u.type(screen.getByLabelText('API key from the test network'), 'A'.repeat(64));
+    await u.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() => expect(toggle().disabled).toBe(false));
+    expect(card.queryByText(AUTO_TESTNET_UNAVAILABLE_TEXT.no_key)).toBeNull();
+
+    await u.click(toggle());
+    const confirm = card.getByRole('group', { name: 'Switch on automatic trading on the test network' });
+    expect(
+      within(confirm).getByText(
+        /with test funds: the same limit buy at the setup's entry, for about 10 USDT\./,
+      ),
+    ).toBeTruthy();
+    expect(find('POST', '/api/v1/practice/automatic/testnet/on')).toHaveLength(0);
+    await u.click(within(confirm).getByRole('button', { name: 'Switch on for the test network' }));
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('true'));
+    expect(find('POST', '/api/v1/practice/automatic/testnet/on')[0]!.body).toEqual({ version: 3 });
+    expect(card.getByText('On')).toBeTruthy();
+    // Back on the switch, and said aloud.
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+    expect(
+      screen.getByText(
+        'Automatic trading on the test network is on. Each automatic practice buy is also placed there, with test funds.',
+      ),
+    ).toBeTruthy();
+
+    // Off at once: it stops new buys only.
+    await u.click(toggle());
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('false'));
+    expect(find('POST', '/api/v1/practice/automatic/testnet/off')).toHaveLength(1);
+    expect(
+      screen.getByText(
+        'Automatic trading on the test network is off. Buys already sent, and their exits, stay.',
+      ),
+    ).toBeTruthy();
+  });
+
+  it('reads the switch again when automatic trading changes elsewhere, and says why nothing is sent', async () => {
+    let copy: PracticeStrategy['testnet'] = { enabled: true, available: true, unavailableReason: null };
+    let enabled = true;
+    api({
+      overview: () => overview(key('verified')),
+      strategy: () => ({ ...strategy(copy), enabled }),
+    });
+    const { server } = await page();
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('true'));
+    await waitFor(() => expect(server.subscribed()).toContain(channels.practice));
+    // Stopped in another tab: the copy stays on, but automatic trading is off.
+    enabled = false;
+    copy = { enabled: true, available: false, unavailableReason: 'automatic_off' };
+    server.push(channels.practice, 'practice.automatic', { event: 'stopped', cancelled: 2 });
+    const note = `Nothing is sent to the test network for now. ${AUTO_TESTNET_UNAVAILABLE_TEXT.automatic_off}`;
+    await autoCard().findByText(note);
+    // On, so it can still be switched off.
+    expect(
+      autoCard().getByRole('switch', { name: 'Also on the test network', description: note }),
+    ).toHaveProperty('disabled', false);
+  });
+
+  it('labels automatic orders and their exit legs, links them to their setup, and shows each buy’s exit or why it has none (17.7)', async () => {
+    const auto = { source: 'auto', setupId: SETUP_ID, decisionId: id(90) } as const;
+    const exitOf = (status: 'open' | 'done', soldBy: 'stop' | 'target' | null = null) => ({
+      listId: id(50),
+      status,
+      quantity: '0.000999',
+      stopPrice: '57000.00',
+      targetPrice: '63000.00',
+      soldBy,
+      venueError: null,
+    });
+    const stop = order(11, {
+      ...auto,
+      side: 'sell',
+      type: 'stop_loss',
+      role: 'exit_stop',
+      limitPrice: null,
+      stopPrice: '57000.00',
+      orderListId: id(50),
+    });
+    const target = order(12, {
+      ...auto,
+      side: 'sell',
+      type: 'limit_maker',
+      role: 'exit_target',
+      limitPrice: '63000.00',
+      orderListId: id(50),
+    });
+    const manual = order(13);
+    const waiting = order(14, { ...auto, setupId: null, decisionId: id(91) });
+    const bought = order(10, { ...auto, status: 'filled', executedQuantity: '0.001', exit: exitOf('open') });
+    const sold = order(9, {
+      ...auto,
+      status: 'filled',
+      executedQuantity: '0.001',
+      exit: exitOf('done', 'target'),
+    });
+    const stopped = order(8, { ...auto, status: 'filled', executedQuantity: '0.001', noExit: 'stopped' });
+    const market = order(7, {
+      ...auto,
+      side: 'sell',
+      type: 'market',
+      role: 'exit_market',
+      limitPrice: null,
+      status: 'filled',
+      executedQuantity: '0.000999',
+    });
+    const { find } = api({
+      overview: () => overview(key('verified')),
+      open: [stop, target, manual, waiting],
+      all: [stop, target, manual, waiting, bought, sold, stopped, market],
+      extra: {
+        [`POST /api/v1/testnet/orders/${waiting.id}/cancel`]: { ...waiting, cancelRequested: true },
+      },
+    });
+    await page();
+    await screen.findByRole('table', { name: 'Open test-network orders' });
+    const OPEN = 'Open test-network orders';
+
+    // The exit's two halves: labelled by their part, the stop with its trigger price. Only stopping
+    // automatic trading (or the kill switch) cancels them: no Cancel button.
+    const stopRow = row(OPEN, stop);
+    expect(stopRow.getByText('Exit: stop')).toBeTruthy();
+    expect(stopRow.getByText('Automatic')).toBeTruthy();
+    expect(stopRow.getByText('Stop 57,000')).toBeTruthy();
+    expect(stopRow.getByRole('link', { name: 'Its setup' }).getAttribute('href')).toBe(`/setups/${SETUP_ID}`);
+    expect(stopRow.queryByRole('button', { name: /^Cancel / })).toBeNull();
+    expect(stopRow.getByText('Cancelled only by Stop automatic trading')).toBeTruthy();
+    expect(
+      stopRow.getByRole('button', { name: 'Check BTCUSDT automatic stop with the test network' }),
+    ).toBeTruthy();
+    const targetRow = row(OPEN, target);
+    expect(targetRow.getByText('Exit: target')).toBeTruthy();
+    expect(targetRow.getByText('63,000')).toBeTruthy();
+    expect(targetRow.queryByRole('button', { name: /^Cancel / })).toBeNull();
+    expect(
+      screen.getByText(
+        /Only stopping automatic trading, on the Practice balances tab, or an admin's kill switch/,
+      ),
+    ).toBeTruthy();
+    // An automatic buy still waiting to fill: labelled, with no setup link when it has none; Check and
+    // Cancel as a manual order.
+    const waitingRow = row(OPEN, waiting);
+    expect(waitingRow.getByText('Automatic')).toBeTruthy();
+    expect(waitingRow.queryByRole('link', { name: 'Its setup' })).toBeNull();
+    expect(
+      waitingRow.getByRole('button', { name: 'Check BTCUSDT automatic buy with the test network' }),
+    ).toBeTruthy();
+    // A manual order is as before: no label, and it can be checked with the venue.
+    const manualRow = row(OPEN, manual);
+    expect(manualRow.getByText('Limit')).toBeTruthy();
+    expect(manualRow.queryByText('Automatic')).toBeNull();
+    expect(
+      manualRow.getByRole('button', { name: 'Check BTCUSDT buy order with the test network' }),
+    ).toBeTruthy();
+    expect(manualRow.getByRole('button', { name: 'Cancel BTCUSDT buy order' })).toBeTruthy();
+
+    const u = userEvent.setup();
+    await u.click(waitingRow.getByRole('button', { name: 'Cancel BTCUSDT automatic buy' }));
+    await waitFor(() => expect(find('POST', `/api/v1/testnet/orders/${waiting.id}/cancel`)).toHaveLength(1));
+
+    // Each automatic buy's exit: open, which half sold, or why there is none.
+    const HISTORY = 'Test-network orders';
+    await waitFor(() => expect(row(HISTORY, bought).getByText('Automatic')).toBeTruthy());
+    expect(row(HISTORY, bought).getByText('Exit: stop at 57,000, target at 63,000 (open)')).toBeTruthy();
+    expect(
+      row(HISTORY, sold).getByText('Exit: stop at 57,000, target at 63,000 (done: sold by the target)'),
+    ).toBeTruthy();
+    expect(row(HISTORY, stopped).getByText(TESTNET_NO_EXIT_TEXT.stopped)).toBeTruthy();
+    expect(row(HISTORY, market).getByText('Exit: market sell')).toBeTruthy();
+    expect(row(HISTORY, market).getByText('Market')).toBeTruthy();
+    expect(row(HISTORY, manual).queryByText(/^Exit/)).toBeNull();
+  });
+
+  it('says why an automatic buy could not be switched on: a 422 with its reason', async () => {
+    let calls = 0;
+    api({
+      overview: () => overview(key('verified')),
+      strategy: () => {
+        calls += 1;
+        return calls === 1
+          ? strategy()
+          : strategy({ available: false, unavailableReason: 'test_network_off' });
+      },
+      extra: {
+        'POST /api/v1/practice/automatic/testnet/on': problem(422, 'The test network is off.', {
+          code: 'ORDER_REFUSED',
+          reason: 'test_network_off',
+        }),
+      },
+    });
+    await page();
+    await waitFor(() => expect(toggle().disabled).toBe(false));
+    const u = userEvent.setup();
+    await u.click(toggle());
+    await u.click(autoCard().getByRole('button', { name: 'Switch on for the test network' }));
+    const title = await autoCard().findByText(
+      'Automatic trading on the test network could not be switched on',
+    );
+    expect(title.parentElement!.textContent).toContain(AUTO_TESTNET_UNAVAILABLE_TEXT.test_network_off);
+    // Read again: the switch says why, too.
+    await waitFor(() =>
+      expect(
+        autoCard().getByRole('switch', {
+          name: 'Also on the test network',
+          description: AUTO_TESTNET_UNAVAILABLE_TEXT.test_network_off,
+        }),
+      ).toHaveProperty('disabled', true),
+    );
   });
 });

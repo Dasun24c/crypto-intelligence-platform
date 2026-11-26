@@ -117,6 +117,7 @@ export interface Database {
   'trading.auto_days': TradingAutoDaysTable;
   'trading.testnet_keys': TestnetKeysTable;
   'trading.testnet_orders': TestnetOrdersTable;
+  'trading.testnet_order_lists': TestnetOrderListsTable;
   'trading.testnet_fills': TestnetFillsTable;
   'trading.testnet_accounts': TestnetAccountsTable;
   'trading.testnet_controls': TestnetControlsTable;
@@ -613,6 +614,8 @@ export interface TradingStrategiesTable {
   rules: ColumnType<Json, Json, Json>;
   version: Generated<number>;
   paused_until: Date | null;
+  /** Also place its buys on the test network (migration 0018, ADR 028). */
+  testnet_enabled: Generated<boolean>;
   updated_by: string | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
@@ -633,8 +636,18 @@ export interface TradingAutoDecisionsTable {
   order_id: string | null;
   strategy_version: number;
   decided_at: Date;
+  /** The test network's copy of a placed buy (migration 0018, ADR 028): the hand-off's state. */
+  testnet_state: TestnetHandoffState | null;
+  testnet_reason: string | null;
+  testnet_order_id: string | null;
+  /** The live market's best ask the decision was made on. */
+  testnet_live_price: string | null;
+  price_gap_pct: string | null;
+  testnet_decided_at: Date | null;
   created_at: Generated<Date>;
 }
+
+export type TestnetHandoffState = 'pending' | 'sent' | 'not_sent';
 
 /** One account's automatic trading on one UTC day (migration 0013). */
 export interface TradingAutoDaysTable {
@@ -704,7 +717,7 @@ export interface TestnetOrdersTable {
   client_order_id: string;
   symbol: string;
   side: 'buy' | 'sell';
-  type: 'market' | 'limit';
+  type: 'market' | 'limit' | 'stop_loss' | 'limit_maker';
   quantity: string;
   limit_price: string | null;
   value_estimate: string | null;
@@ -719,6 +732,42 @@ export interface TestnetOrdersTable {
   sent_at: Date | null;
   venue_updated_at: Date | null;
   check_result: unknown;
+  /** Migration 0018 (ADR 028): who made it, and for an automatic one its decision, setup and part. */
+  source: Generated<'manual' | 'auto'>;
+  setup_id: string | null;
+  decision_id: string | null;
+  role: Generated<TestnetOrderRoleValue>;
+  stop_price: string | null;
+  order_list_id: string | null;
+  exit_note: string | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export type TestnetOrderRoleValue = 'entry' | 'exit_stop' | 'exit_target' | 'exit_market';
+
+export type TestnetOrderListStatusValue =
+  'new' | 'sending' | 'unknown' | 'open' | 'done' | 'cancelled' | 'rejected' | 'not_placed' | 'reset';
+
+/** An automatic buy's exit: one OCO order list at the venue (migration 0018, ADR 028). */
+export interface TestnetOrderListsTable {
+  id: string;
+  user_id: string;
+  key_id: string;
+  entry_order_id: string;
+  symbol: string;
+  quantity: string;
+  stop_price: string;
+  target_price: string;
+  status: TestnetOrderListStatusValue;
+  venue_order_list_id: string | null;
+  list_status: string | null;
+  /** The half that filled, once done. */
+  sold_by: 'stop' | 'target' | null;
+  venue_error: string | null;
+  cancel_requested_at: Date | null;
+  sent_at: Date | null;
+  venue_updated_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
@@ -1064,6 +1113,8 @@ export type TradingAutoDayRow = Selectable<TradingAutoDaysTable>;
 export type TestnetKeyRow = Selectable<TestnetKeysTable>;
 export type TestnetOrderRow = Selectable<TestnetOrdersTable>;
 export type NewTestnetOrder = Insertable<TestnetOrdersTable>;
+export type TestnetOrderListRow = Selectable<TestnetOrderListsTable>;
+export type NewTestnetOrderList = Insertable<TestnetOrderListsTable>;
 export type TestnetFillRow = Selectable<TestnetFillsTable>;
 export type TestnetAccountRow = Selectable<TestnetAccountsTable>;
 export type AiAnalysisRow = Selectable<AiAnalysesTable>;

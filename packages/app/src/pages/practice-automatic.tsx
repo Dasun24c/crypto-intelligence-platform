@@ -6,6 +6,7 @@ import {
   AUTO_SKIP_REASONS,
   AUTO_SKIP_TEXT,
   type AutoDecision,
+  type AutoDecisionTestnet,
   type AutoRules,
   AutoRulesSchema,
   type AutoSizing,
@@ -15,6 +16,7 @@ import {
   type Pattern,
   type PracticeOrder,
   type PracticeStrategy,
+  PracticeStrategySchema,
   REFUSAL_TEXT,
   RefusalReasonSchema,
   type Venue,
@@ -39,13 +41,16 @@ import {
   Th,
 } from '@cip/ui';
 import { ApiError } from '../api/client.js';
+import { AutoTestnetSwitch } from '../components/auto-testnet-switch.js';
 import { PracticeBanner } from '../components/practice-banner.js';
+import { TestnetBanner } from '../components/testnet-banner.js';
 import { ALERT_RULES_KEY, AUTO_TRADE_ALERTS, missingAutoTradeAlerts } from '../lib/alert-rules.js';
 import { formatDecimal } from '../lib/decimal.js';
 import { formatInstant } from '../lib/format.js';
 import { VENUE_LABEL } from '../lib/market.js';
 import { isLiveOrder, signed } from '../lib/practice.js';
 import { PATTERN_TITLE, PATTERNS } from '../lib/setups.js';
+import { decisionTestnetText, priceGapText } from '../lib/testnet.js';
 import { PRACTICE_KEYS, useAutoDecisions, useAutoStrategy } from '../live/practice.js';
 import { useDisplayTimeZone, useSession } from '../session.js';
 
@@ -53,7 +58,9 @@ import { useDisplayTimeZone, useSession } from '../session.js';
  * Automatic practice trading (Phase 16, REQUIREMENTS §11 revision 5, ADR 022): the user's own rules,
  * the switch, today's figures, the stop button and the decision log. The broker places the orders;
  * this card only changes what the user asked for. Practice balances only. Since 2026-11-16 it also
- * offers notifications of each automatic trade: alert rules of the user's own (ADR 022).
+ * offers notifications of each automatic trade: alert rules of the user's own (ADR 022). Since Phase
+ * 17 (ADR 028), a second switch copies its buys to the user's test-network account, and each decision
+ * says whether its buy went there.
  */
 
 type NumberField =
@@ -383,7 +390,11 @@ function AutomaticBody({
   const savedPairs = instruments.filter((i) => s.rules.instrumentIds.includes(i.id));
 
   const settle = (next: PracticeStrategy) => {
-    queryClient.setQueryData(PRACTICE_KEYS.automatic, next);
+    // As the query reads it, with the defaults of fields an older server leaves out; an answer that
+    // cannot be read is read again instead.
+    const parsed = PracticeStrategySchema.safeParse(next);
+    if (parsed.success) queryClient.setQueryData(PRACTICE_KEYS.automatic, parsed.data);
+    else void queryClient.invalidateQueries({ queryKey: PRACTICE_KEYS.automatic });
     void queryClient.invalidateQueries({ queryKey: PRACTICE_KEYS.decisions });
   };
   const failed = (err: unknown, title: string) => {
@@ -487,12 +498,18 @@ function AutomaticBody({
       settle(res.body);
       void queryClient.invalidateQueries({ queryKey: PRACTICE_KEYS.open });
       const done = res.status === 200;
+      // The stop also switches the test-network copy off and cancels its orders there (ADR 028).
+      const testnet = !s.testnet.enabled
+        ? ''
+        : done
+          ? ' On the test network too: it is off, and its orders there are cancelled. What they bought stays in your test balance.'
+          : ' On the test network too: it is off, and its orders there are being cancelled. What they bought stays in your test balance.';
       setResult({
         tone: 'ok',
         title: done ? 'Stopped' : 'Stopping',
         body: done
-          ? 'Automatic trading is off and its orders are cancelled. What it bought stays in your practice balance.'
-          : 'Automatic trading is off; its orders are being cancelled. What it bought stays in your practice balance.',
+          ? `Automatic trading is off and its orders are cancelled. What it bought stays in your practice balance.${testnet}`
+          : `Automatic trading is off; its orders are being cancelled. What it bought stays in your practice balance.${testnet}`,
       });
       onAnnounce(
         done ? 'Automatic trading stopped; its orders are cancelled.' : 'Automatic trading stopping.',
@@ -557,6 +574,9 @@ function AutomaticBody({
             , with a stop and a target. At most {s.rules.maxOpenTrades} open at once and{' '}
             {s.rules.maxOrdersPerDay} a day; it pauses until 00:00 UTC once the day&apos;s closed trades lose{' '}
             {s.rules.dailyLossPct} % of the starting balance. You can stop it at any time.
+            {s.testnet.enabled
+              ? ' “Also on the test network” is on: each buy is also placed on Binance’s test network, with test funds.'
+              : null}
           </p>
           {offerAlerts ? (
             <label className="flex items-start gap-2 text-sm">
@@ -590,6 +610,9 @@ function AutomaticBody({
             Stop automatic practice trading? It switches off, and its{' '}
             {liveAutoOrders === 1 ? 'working order is' : `${liveAutoOrders} working orders are`} cancelled,
             stops and targets included. What it bought stays in your practice balance.
+            {s.testnet.enabled
+              ? ' It stops on the test network too: the switch goes off, and its orders there are cancelled, exits included. What they bought stays in your test balance.'
+              : null}
           </p>
           <div className="flex gap-2">
             <Button size="sm" variant="danger" busy={busy === 'stop'} onClick={() => void stop()}>
@@ -606,6 +629,19 @@ function AutomaticBody({
           </div>
         </div>
       ) : null}
+
+      <div
+        className="space-y-2 rounded-md border border-testnet/40 p-3"
+        data-auto-testnet={s.testnet.enabled ? 'on' : 'off'}
+      >
+        <TestnetBanner />
+        <AutoTestnetSwitch
+          strategy={s}
+          blocked={dirty ? 'Save or undo your changes to switch it on.' : null}
+          onAnnounce={onAnnounce}
+          onResult={setResult}
+        />
+      </div>
 
       {s.enabled && s.pausedUntil !== null ? (
         <Alert tone="warn" title="Paused for today">
@@ -802,8 +838,8 @@ function AutoNotifications({
     return (
       <p className="text-sm" data-auto-notify="on">
         Notifications are on for each automatic buy placed, each practice order filled, each stop or target
-        sold and a pause: in your inbox, and on your desktop or in your browser while the app is open, as your
-        alert rules say. Change them in the{' '}
+        sold, a pause, and each automatic trade on the test network: in your inbox, and on your desktop or in
+        your browser while the app is open, as your alert rules say. Change them in the{' '}
         <Link to="/alerts" className="text-accent underline">
           Alert Center
         </Link>
@@ -841,11 +877,32 @@ function AutoNotifications({
   );
 }
 
+/** A placed decision's copy on the test network (ADR 028): sent, waiting, or not sent and why. */
+function DecisionTestnet({ testnet: t }: { testnet: AutoDecisionTestnet | null }) {
+  if (!t) return <span className="text-fg-muted">—</span>;
+  return (
+    <span data-testnet-state={t.state}>
+      {t.state === 'sent' ? (
+        <Link to="/practice/test-network" className="text-testnet underline">
+          {decisionTestnetText(t)}
+        </Link>
+      ) : (
+        decisionTestnetText(t)
+      )}
+      {t.priceGapPct !== null ? (
+        <span className="block text-xs text-fg-muted">{priceGapText(t.priceGapPct)}</span>
+      ) : null}
+    </span>
+  );
+}
+
 function DecisionLog({ instruments }: { instruments: readonly Instrument[] }) {
   const decisions = useAutoDecisions();
   const timeZone = useDisplayTimeZone();
   const byId = new Map(instruments.map((i) => [i.id, i]));
   const items = decisions.data?.pages.flatMap((p) => p.items) ?? [];
+  // The test-network column once any decision listed has a copy there.
+  const testnet = items.some((d) => Boolean(d.testnet));
   return (
     <section aria-labelledby="auto-log-title" className="space-y-2">
       <h3 id="auto-log-title" className="font-medium">
@@ -874,6 +931,7 @@ function DecisionLog({ instruments }: { instruments: readonly Instrument[] }) {
                 <Th>Outcome</Th>
                 <Th>Why</Th>
                 <Th>Order</Th>
+                {testnet ? <Th>Test network</Th> : null}
               </tr>
             </thead>
             <tbody>
@@ -894,6 +952,11 @@ function DecisionLog({ instruments }: { instruments: readonly Instrument[] }) {
                         ? `Buy ${formatDecimal(d.order.quantity)} at ${formatDecimal(d.order.limitPrice)}${d.order.stop ? `, stop ${formatDecimal(d.order.stop)}` : ''}${d.order.target ? `, target ${formatDecimal(d.order.target)}` : ''}`
                         : '—'}
                     </Td>
+                    {testnet ? (
+                      <Td className="text-sm">
+                        <DecisionTestnet testnet={d.testnet} />
+                      </Td>
+                    ) : null}
                   </tr>
                 );
               })}

@@ -8,7 +8,9 @@ export const ALERT_RULES_KEY = ['alerts', 'rules'] as const;
  * Notifications of automatic practice trading (changed 2026-11-16, at a user's request; ADR 022): the
  * alert rules the automatic trading card offers to make, so that each automatic buy placed, each
  * practice order filled, each stop or target sold and a pause reach the inbox, and as desktop or
- * browser notifications while the app is open. No cooldown: each is a trade of its own.
+ * browser notifications while the app is open. No cooldown: each is a trade of its own. Since Phase 17
+ * (ADR 028) also each automatic trade on the test network: a buy placed, filled or not sent, an exit
+ * sold, or a buy left with no exit.
  */
 export const AUTO_TRADE_ALERTS: readonly CreateAlertRuleRequest[] = [
   {
@@ -39,6 +41,13 @@ export const AUTO_TRADE_ALERTS: readonly CreateAlertRuleRequest[] = [
     cooldownSec: 0,
     channels: ['in_app', 'desktop', 'web'],
   },
+  {
+    name: 'Automatic test-network trade',
+    condition: { kind: 'testnet_auto_order' },
+    severity: 'info',
+    cooldownSec: 0,
+    channels: ['in_app', 'desktop', 'web'],
+  },
 ];
 
 /**
@@ -62,7 +71,7 @@ export function missingAutoTradeAlerts(rules: readonly AlertRule[]): CreateAlert
   });
 }
 
-/** The sixteen condition kinds, in the order the rule form offers them. */
+/** The seventeen condition kinds, in the order the rule form offers them. */
 export const KIND_LABELS: Record<AlertConditionKind, string> = {
   price_cross: 'Price crosses a level',
   price_change_pct: 'Price moves by a percentage',
@@ -80,12 +89,14 @@ export const KIND_LABELS: Record<AlertConditionKind, string> = {
   practice_exit: 'Practice stop or target reached (simulated)',
   practice_auto_order: 'Automatic practice order placed (simulated)',
   practice_auto_paused: 'Automatic practice trading paused (simulated)',
+  testnet_auto_order: 'Automatic test-network trades',
 };
 export const KINDS = Object.keys(KIND_LABELS) as AlertConditionKind[];
 
 /**
  * Kinds that watch instruments (the rest are about PAXG's spread, the calendar, the gold market, or
- * the pause of the user's automatic practice trading).
+ * the pause of the user's automatic practice trading). Automatic test-network trades watch the live
+ * Binance pair with the test-network order's symbol.
  */
 export function watchesInstruments(kind: AlertConditionKind): boolean {
   return (
@@ -129,6 +140,7 @@ export function defaultCondition(kind: AlertConditionKind): AlertCondition {
       return { kind, on: ['stop', 'target'] };
     case 'practice_auto_order':
     case 'practice_auto_paused':
+    case 'testnet_auto_order':
       return { kind };
   }
 }
@@ -194,6 +206,8 @@ export function describeCondition(c: AlertCondition): string {
       return 'Your automatic practice trading placed an order (simulated)';
     case 'practice_auto_paused':
       return 'Your automatic practice trading paused at its daily loss limit (simulated)';
+    case 'testnet_auto_order':
+      return 'Your automatic trading on the test network: a buy placed, filled or not sent, an exit sold, or no exit (test funds)';
   }
 }
 

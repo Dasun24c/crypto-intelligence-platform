@@ -162,9 +162,11 @@ async function cancelAll(request: APIRequestContext): Promise<void> {
   const open = await json<{ items: Order[] }>(
     await request.get('/api/v1/testnet/orders?status=open&limit=1000', { headers }),
   );
-  for (const o of open.items)
+  // An automatic exit's halves are left alone: only the stop button and the kill switch cancel them (Phase 17).
+  const mine = open.items.filter((o) => !(o as Order & { orderListId?: string | null }).orderListId);
+  for (const o of mine)
     await json(await request.post(`/api/v1/testnet/orders/${o.id}/cancel`, { headers }), 200, 202);
-  for (const o of open.items) await until(request, o.id, (x) => !LIVE_STATUSES.includes(x.status));
+  for (const o of mine) await until(request, o.id, (x) => !LIVE_STATUSES.includes(x.status));
 }
 
 const floorTo = (value: number, step: string) => {

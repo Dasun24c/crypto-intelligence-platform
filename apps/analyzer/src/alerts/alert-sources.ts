@@ -1,4 +1,4 @@
-import type { AlertSource, InstrumentRef } from '@cip/alerts';
+import { type AlertSource, type InstrumentRef, testnetAutoSources, testnetNotSentSource } from '@cip/alerts';
 import {
   type FeedStatusEvent,
   type GapOpenedEvent,
@@ -10,6 +10,7 @@ import {
   type SmcEventMessage,
   type StructureEvent,
   type Sweep,
+  TestnetOrderMessageSchema,
   type Tf,
   type Wall,
   type ZoneStatusChange,
@@ -220,27 +221,40 @@ export function fromMarketEvent(
   }
 }
 
+/** Where a `practice:events` entry came from, and how to name the pairs it mentions. */
+export interface PracticeEventContext {
+  /** The live pair with this id. */
+  ref: (instrumentId: string) => InstrumentRef | null;
+  /** The live Binance pair with this symbol (the test network's pairs have Binance's symbols). */
+  binanceRef: (symbol: string) => InstrumentRef | null;
+  /** When the entry was written (its stream id's first part, ms). */
+  writtenAt: number;
+  processedAt: number;
+}
+
 /**
- * A `practice:events` entry (ADR 021) as an alert source for the order's owner: a buy or sell that
- * ended with fills (filled, or cancelled after filling in part), or a protective stop or target that
- * sold; and from automatic practice trading (ADR 022), a buy it placed, or its daily loss limit's
- * pause. Orders placed by hand or still working, fills of orders still open, skipped setups and
- * balances raise nothing; the rule's dedupe key keeps each outcome to one alert.
+ * A `practice:events` entry (ADR 021) as alert sources for its owner: a buy or sell that ended with
+ * fills (filled, or cancelled after filling in part), or a protective stop or target that sold; from
+ * automatic practice trading (ADR 022), a buy it placed, or its daily loss limit's pause; and from
+ * its copy on the test network (ADR 028), each step of an automatic test-network trade, or a buy
+ * that was not sent there. Orders placed by hand or still working, fills of orders still open,
+ * skipped setups and balances raise nothing; the rule's dedupe key keeps each outcome to one alert.
  */
 export function fromPracticeEvent(
   type: string,
   userId: string,
   data: unknown,
-  ref: (instrumentId: string) => InstrumentRef | null,
-  processedAt: number,
-): AlertSource | null {
-  if (type === 'practice.automatic' && userId) return fromAutomatic(userId, data, ref, processedAt);
-  if (type !== 'practice.order' || !userId) return null;
+  ctx: PracticeEventContext,
+): AlertSource[] {
+  if (!userId) return [];
+  if (type === 'practice.automatic') return fromAutomatic(userId, data, ctx);
+  if (type === 'testnet.order') return fromTestnetOrder(userId, data, ctx);
+  if (type !== 'practice.order') return [];
   const parsed = PracticeOrderMessageSchema.safeParse(data);
-  if (!parsed.success) return null;
+  if (!parsed.success) return [];
   const o = parsed.data.order;
-  const instrument = ref(o.instrumentId);
-  if (!instrument || o.averagePrice === null || dec(o.filledQuantity).lte(0)) return null;
+  const instrument = ctx.ref(o.instrumentId);
+  if (!instrument || o.averagePrice === null || dec(o.filledQuantity).lte(0)) return [];
   const event =
     o.type === 'stop'
       ? 'stop_filled'
@@ -249,54 +263,69 @@ export function fromPracticeEvent(
         : o.status === 'filled' || o.status === 'cancelled'
           ? 'order_done'
           : null;
-  if (!event) return null;
-  return {
-    kind: 'practice',
-    userId,
-    instrument,
-    at: o.updatedAt,
-    event,
-    orderId: o.id,
-    side: o.side,
-    quantity: o.filledQuantity,
-    price: o.averagePrice,
-    processedAt,
-  };
+  if (!event) return [];
+  return [
+    {
+      kind: 'practice',
+      userId,
+      instrument,
+      at: o.updatedAt,
+      event,
+      orderId: o.id,
+      side: o.side,
+      quantity: o.filledQuantity,
+      price: o.averagePrice,
+      processedAt: ctx.processedAt,
+    },
+  ];
 }
 
-function fromAutomatic(
-  userId: string,
-  data: unknown,
-  ref: (instrumentId: string) => InstrumentRef | null,
-  processedAt: number,
-): AlertSource | null {
+function fromAutomatic(userId: string, data: unknown, ctx: PracticeEventContext): AlertSource[] {
   const parsed = PracticeAutomaticMessageSchema.safeParse(data);
-  if (!parsed.success) return null;
+  if (!parsed.success) return [];
   const m = parsed.data;
   if (m.event === 'paused')
-    return {
-      kind: 'practice_pause',
-      userId,
-      at: m.at,
-      until: m.until,
-      result: m.result,
-      asset: m.asset,
-      processedAt,
-    };
-  if (m.event !== 'decision' || m.decision.outcome !== 'placed') return null;
+    return [
+      {
+        kind: 'practice_pause',
+        userId,
+        at: m.at,
+        until: m.until,
+        result: m.result,
+        asset: m.asset,
+        processedAt: ctx.processedAt,
+      },
+    ];
+  if (m.event !== 'decision' || m.decision.outcome !== 'placed') return [];
   const { decision } = m;
-  const instrument = ref(decision.instrumentId);
-  if (!instrument || !decision.orderId || !decision.order) return null;
-  return {
-    kind: 'practice',
-    userId,
-    instrument,
-    at: decision.decidedAt,
-    event: 'auto_placed',
-    orderId: decision.orderId,
-    side: 'buy',
-    quantity: decision.order.quantity,
-    price: decision.order.limitPrice,
-    processedAt,
-  };
+  const instrument = ctx.ref(decision.instrumentId);
+  if (!instrument) return [];
+  const sources: AlertSource[] = [];
+  // The test-network desk publishes the decision again when it takes the copy up: the buy's own
+  // alert is then a repeat, which its dedupe key drops.
+  if (decision.orderId && decision.order)
+    sources.push({
+      kind: 'practice',
+      userId,
+      instrument,
+      at: decision.decidedAt,
+      event: 'auto_placed',
+      orderId: decision.orderId,
+      side: 'buy',
+      quantity: decision.order.quantity,
+      price: decision.order.limitPrice,
+      processedAt: ctx.processedAt,
+    });
+  const notSent = testnetNotSentSource(userId, decision, instrument, ctx.writtenAt, ctx.processedAt);
+  if (notSent) sources.push(notSent);
+  return sources;
+}
+
+/** An automatic test-network order as it changed (ADR 028): the steps of its trade it shows. */
+function fromTestnetOrder(userId: string, data: unknown, ctx: PracticeEventContext): AlertSource[] {
+  const parsed = TestnetOrderMessageSchema.safeParse(data);
+  if (!parsed.success || parsed.data.order.source !== 'auto') return [];
+  const instrument = ctx.binanceRef(parsed.data.order.symbol);
+  if (!instrument) return [];
+  return testnetAutoSources(userId, parsed.data.order, instrument, ctx.processedAt);
 }

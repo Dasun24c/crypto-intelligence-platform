@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Approved 2026-11-22** ("Approve as written"), with your three answers (N2, N3, N8) and the recommended choice for each other decision, and applied to REQUIREMENTS.md (revision 8) and the Phase 0 documents. Nothing is built: Phase 17 starts when you say "Start Phase 17". |
+| Status | **Approved 2026-11-22** ("Approve as written"), with your three answers (N2, N3, N8) and the recommended choice for each other decision, and applied to REQUIREMENTS.md (revision 8) and the Phase 0 documents. Phase 17 was built and accepted on 2026-11-24 ([acceptance report](../phase-17/acceptance-report.md)), with its runs on the live test network (17.1, 17.2) carried forward. |
 | Date | 2026-11-22 |
 | Changed | [REQUIREMENTS.md](../../REQUIREMENTS.md) (revision 8), the [requirements analysis](../phase-0/01-requirements-analysis.md), the [implementation plan](../phase-0/08-implementation-plan.md), the [architecture](../phase-0/03-architecture.md), the [risk register](../phase-0/04-risks-and-dependencies.md), the [data model](../phase-0/05-data-model.md), the [API contracts](../phase-0/06-api-contracts.md), a note in [ADR 022](../adr/022-automatic-practice-trading.md) and [ADR 027](../adr/027-exchange-test-networks.md), and [proposal 001](001-trading.md)'s rule 2 |
 | Decisions | N1–N9, in [§9](#9-decisions-for-you) |

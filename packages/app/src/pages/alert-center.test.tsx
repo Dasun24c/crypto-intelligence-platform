@@ -219,6 +219,56 @@ describe('alerts in the app (Phase 8)', () => {
     });
   });
 
+  it('offers automatic test-network trades as a kind with no options, and lists such a rule (Phase 17)', async () => {
+    const testnetRule: AlertRule = {
+      ...RULE,
+      id: '019a7000-0000-7000-8000-0000000000a2',
+      name: 'My test-network trades',
+      condition: { kind: 'testnet_auto_order' },
+      severity: 'info',
+    };
+    const { find } = api([], {
+      'GET /api/v1/alerts/rules': [RULE, testnetRule],
+      'POST /api/v1/alerts/rules': (r: ApiRequest) => ({ ...testnetRule, ...(r.body as object), id: 'new' }),
+    });
+    const { session, user } = await signedIn();
+    renderApp('/alerts', session, user);
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(`li[data-rule-id="${testnetRule.id}"]`);
+      if (!el) throw new Error('the rule is not listed yet');
+      return el;
+    });
+    // The user's own automatic trades, on every pair unless the rule names some.
+    expect(
+      within(row).getByText(
+        'Your automatic trading on the test network: a buy placed, filled or not sent, an exit sold, or no exit (test funds) · all instruments',
+      ),
+    ).toBeTruthy();
+
+    await userEvent.click(screen.getByRole('button', { name: 'New rule' }));
+    const form = within(screen.getByRole('form', { name: 'New alert rule' }));
+    expect(form.getByRole('option', { name: 'Automatic test-network trades' })).toBeTruthy();
+    await userEvent.type(form.getByLabelText('Name'), 'Test-network trades');
+    await userEvent.selectOptions(form.getByLabelText('Alert me on'), 'testnet_auto_order');
+    // No options of its own: one line saying what it watches.
+    const condition = within(form.getByRole('group', { name: 'Condition' }));
+    expect(condition.getByText(/When your automatic trading on the test network places a buy/)).toBeTruthy();
+    expect(condition.queryByRole('checkbox')).toBeNull();
+    expect(condition.queryByRole('textbox')).toBeNull();
+    expect(
+      within(form.getByRole('group', { name: 'Instruments' })).getByLabelText<HTMLInputElement>(
+        'All instruments',
+      ).checked,
+    ).toBe(true);
+    await userEvent.click(form.getByRole('button', { name: 'Create rule' }));
+    await waitFor(() => expect(find('POST', '/api/v1/alerts/rules')).toHaveLength(1));
+    expect(find('POST', '/api/v1/alerts/rules')[0]!.body).toMatchObject({
+      name: 'Test-network trades',
+      scope: {},
+      condition: { kind: 'testnet_auto_order' },
+    });
+  });
+
   it('refuses an invalid rule with the contract’s reason, before sending it', async () => {
     const { find } = api();
     const { session, user } = await signedIn();

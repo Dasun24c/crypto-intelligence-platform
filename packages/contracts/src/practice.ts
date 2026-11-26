@@ -356,6 +356,19 @@ export const AUTO_SKIP_TEXT: Readonly<Record<AutoSkipReason, string>> = {
  */
 export const AUTO_DECISION_OUTCOMES = ['placed', 'skipped', 'refused', 'cancelled'] as const;
 
+export const AUTO_TESTNET_STATES = ['pending', 'sent', 'not_sent'] as const;
+
+export const AutoDecisionTestnetSchema = z.object({
+  state: z.enum(AUTO_TESTNET_STATES),
+  /** Why it was not sent (TESTNET_AUTO_REASONS in the test-network contracts). */
+  reason: z.string().nullable(),
+  /** The test-network buy it made. */
+  orderId: UuidSchema.nullable(),
+  /** How far the test network's price was from the live market's when it was checked, in %. */
+  priceGapPct: DecimalSchema.nullable(),
+});
+export type AutoDecisionTestnet = z.infer<typeof AutoDecisionTestnetSchema>;
+
 export const AutoDecisionSchema = z.object({
   id: UuidSchema,
   setupId: UuidSchema,
@@ -376,8 +389,35 @@ export const AutoDecisionSchema = z.object({
   /** The rules' version the decision used. */
   strategyVersion: z.number().int().nonnegative(),
   decidedAt: TsSchema,
+  /**
+   * A placed buy's copy on the test network (ADR 028), for a user who switched it on: `pending`
+   * until the broker's test-network desk takes it up, then `sent` (with the test-network buy) or
+   * `not_sent` (with a reason from TESTNET_AUTO_REASONS). Null when the copy was off.
+   */
+  testnet: AutoDecisionTestnetSchema.nullable().default(null),
 });
 export type AutoDecision = z.infer<typeof AutoDecisionSchema>;
+
+/**
+ * Why the test-network copy cannot be switched on: automatic practice trading is off, its rules use
+ * the Coinbase account, the user has no verified test-network key, or the server has the test
+ * network switched off.
+ */
+export const AUTO_TESTNET_UNAVAILABLE = [
+  'automatic_off',
+  'not_binance',
+  'no_key',
+  'test_network_off',
+] as const;
+export type AutoTestnetUnavailable = (typeof AUTO_TESTNET_UNAVAILABLE)[number];
+
+export const AUTO_TESTNET_UNAVAILABLE_TEXT: Readonly<Record<AutoTestnetUnavailable, string>> = {
+  automatic_off: 'Switch on automatic practice trading first: the test network copies its buys.',
+  not_binance:
+    'The test network has only Binance’s pairs: your automatic trading uses another practice account.',
+  no_key: 'Connect your test-network key first, on the Binance test network tab.',
+  test_network_off: 'The test network is switched off on this server.',
+};
 
 /** `GET /practice/automatic`. */
 export const PracticeStrategySchema = z.object({
@@ -390,6 +430,14 @@ export const PracticeStrategySchema = z.object({
   updatedAt: TsSchema.nullable(),
   /** Since 00:00 UTC: automatic buys placed, and the result of the automatic trades closed. */
   today: z.object({ orders: z.number().int().nonnegative(), result: DecimalSchema, asset: z.string() }),
+  /** The copy of its buys on the test network (ADR 028): the second switch, and whether it can be on. */
+  testnet: z
+    .object({
+      enabled: z.boolean(),
+      available: z.boolean(),
+      unavailableReason: z.enum(AUTO_TESTNET_UNAVAILABLE).nullable(),
+    })
+    .default({ enabled: false, available: false, unavailableReason: 'automatic_off' }),
 });
 export type PracticeStrategy = z.infer<typeof PracticeStrategySchema>;
 

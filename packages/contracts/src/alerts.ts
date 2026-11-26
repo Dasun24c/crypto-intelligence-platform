@@ -106,6 +106,11 @@ export const AlertConditionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('practice_auto_order') }),
   /** Automatic practice trading: the owner's daily loss limit paused it until 00:00 UTC. */
   z.strictObject({ kind: z.literal('practice_auto_paused') }),
+  /**
+   * Automatic trading on the test network (ADR 028): a test-network copy of the owner's automatic buy
+   * was placed, filled or not sent, its exit sold, or it was left with no exit.
+   */
+  z.strictObject({ kind: z.literal('testnet_auto_order') }),
 ]);
 export type AlertCondition = z.infer<typeof AlertConditionSchema>;
 export type AlertConditionKind = AlertCondition['kind'];

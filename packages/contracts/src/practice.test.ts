@@ -156,5 +156,16 @@ describe('automatic practice trading contracts (Phase 16)', () => {
     };
     expect(AutoDecisionSchema.safeParse(placed).success).toBe(true);
     expect(PracticeAutomaticMessageSchema.safeParse({ event: 'other' }).success).toBe(false);
+    // Phase 17 (ADR 028): a decision from before the test-network copy reads as not copied; a copied
+    // one carries its hand-off state, and only the three states.
+    expect(AutoDecisionSchema.parse(placed).testnet).toBeNull();
+    const copied = {
+      ...placed,
+      testnet: { state: 'not_sent', reason: 'price_gap', orderId: null, priceGapPct: '1.25' },
+    };
+    expect(AutoDecisionSchema.parse(copied).testnet).toEqual(copied.testnet);
+    expect(
+      AutoDecisionSchema.safeParse({ ...copied, testnet: { ...copied.testnet, state: 'lost' } }).success,
+    ).toBe(false);
   });
 });

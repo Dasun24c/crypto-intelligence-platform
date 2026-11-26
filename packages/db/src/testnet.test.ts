@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_TESTNET_LIMITS } from '@cip/contracts';
 import {
+  autoEntryQuantity,
+  exitQuantity,
+  floorToStep,
   type LossFill,
+  priceGapPct,
   realisedLoss,
   splitSymbol,
   testnetLimitRefusal,
@@ -150,5 +154,39 @@ describe('checks before a test-network order leaves (TRD-16)', () => {
   it('names sealed values by kind, user and key pair, and splits USDT symbols', () => {
     expect(testnetSealLabel('api_key', 'u', 'k')).toBe('cip-testnet:v1:api_key:u:k');
     expect(splitSymbol('PAXGUSDT')).toEqual({ base: 'PAXG', quote: 'USDT' });
+  });
+});
+
+describe('automatic test-network orders (ADR 028)', () => {
+  const rules = { stepSize: '0.00001', minQty: '0.00001', minNotional: '5' };
+
+  it('rounds down to a whole number of steps', () => {
+    expect(floorToStep('0.000168', '0.00001')).toBe('0.00016');
+    expect(floorToStep('59201.129', '0.01')).toBe('59201.12');
+    expect(floorToStep('3', '0')).toBe('3');
+  });
+
+  it('measures the gap between the test network and the live market in % of the live price (N5)', () => {
+    expect(priceGapPct('59201.13', '59203.99')).toBe('0.0048');
+    expect(priceGapPct('101', '100')).toBe('1');
+    expect(priceGapPct('98.5', '100')).toBe('1.5');
+    expect(priceGapPct('100', '0')).toBe('100');
+  });
+
+  it('sizes the buy as the practice buy, capped by the order value limit at its price (N4)', () => {
+    // 10 USDT at 59,200: the practice buy's quantity, rounded down to the test network's step.
+    expect(autoEntryQuantity('0.000168', '59200', '100', rules)).toBe('0.00016');
+    // A risk-sized practice buy worth 500 USDT: capped at 100 USDT.
+    expect(autoEntryQuantity('0.0084', '59200', '100', rules)).toBe('0.00168');
+  });
+
+  it('sells what was bought less a base-asset fee, or nothing when that is too little (17.2)', () => {
+    // 0.00016 BTC bought, 0.1 % fee taken in BTC: 0.00015984, rounded down to 0.00015.
+    expect(exitQuantity('0.00016', '0.00000016', '58000', rules)).toBe('0.00015');
+    // A fee in USDT leaves the whole quantity.
+    expect(exitQuantity('0.00016', '0', '58000', rules)).toBe('0.00016');
+    // 0.00005 BTC at a 58,000 stop is 2.90 USDT, under the 5 USDT minimum: no exit.
+    expect(exitQuantity('0.00005', '0', '58000', rules)).toBeNull();
+    expect(exitQuantity('0.00001', '0.00001', '58000', rules)).toBeNull();
   });
 });

@@ -61,6 +61,7 @@ import {
   ticketProblems,
 } from '../lib/practice.js';
 import { type PracticeSearch, readPracticeSearch } from '../lib/search.js';
+import { testnetAutoReasonText } from '../lib/testnet.js';
 import { useLatest } from '../live/hooks.js';
 import {
   PRACTICE_KEYS,
@@ -128,8 +129,15 @@ export function PracticeTradingPage() {
     (m) => {
       if (m.event === 'decision' && m.decision.outcome === 'placed') {
         const i = byId.get(m.decision.instrumentId);
+        const pair = i ? `${i.base}/${i.quote}` : 'a pair';
+        // A placed decision is told again when its copy on the test network is sent or not (ADR 028).
+        const testnet = m.decision.testnet;
         setAnnouncement(
-          `Automatic practice buy placed on ${i ? `${i.base}/${i.quote}` : 'a pair'}. Simulated.`,
+          testnet?.state === 'sent'
+            ? `Automatic buy on ${pair} also sent to the test network. Test funds.`
+            : testnet?.state === 'not_sent'
+              ? `Automatic buy on ${pair} not sent to the test network: ${testnetAutoReasonText(testnet.reason)}`
+              : `Automatic practice buy placed on ${pair}. Simulated.`,
         );
       } else if (m.event === 'paused')
         setAnnouncement(

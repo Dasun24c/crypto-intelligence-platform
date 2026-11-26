@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AlertCondition } from '@cip/contracts';
+import type { AlertCondition, AutoDecision, TestnetOrder } from '@cip/contracts';
 import {
   type AlertSource,
   AlertEvaluator,
@@ -17,6 +17,8 @@ import {
   eventFromRow,
   ruleFromRow,
   SOURCE_OF,
+  testnetAutoSources,
+  testnetNotSentSource,
 } from './index.js';
 
 const BTC = {
@@ -331,8 +333,9 @@ describe('conditions (criterion 8.1, unit)', () => {
   });
 
   it('covers every condition kind, each reading one source kind', () => {
-    // Twelve from Phase 8, the two practice-trading kinds of Phase 14, and two of Phase 16.
-    expect(Object.keys(SOURCE_OF).sort()).toHaveLength(16);
+    // Twelve from Phase 8, the two practice-trading kinds of Phase 14, two of Phase 16 and one of
+    // Phase 17.
+    expect(Object.keys(SOURCE_OF).sort()).toHaveLength(17);
   });
 });
 
@@ -758,5 +761,277 @@ describe('practice trading alerts (ADR 021)', () => {
     });
     expect(e.evaluate([paused], { ...source, userId: 'someone-else' })).toEqual([]);
     expect(e.evaluate([rule({ kind: 'practice_auto_order' })], source)).toEqual([]);
+  });
+});
+
+describe('automatic trading on the test network (ADR 028)', () => {
+  const order = (over: Partial<TestnetOrder> = {}): TestnetOrder => ({
+    id: 'buy-1',
+    clientOrderId: 'buy-1',
+    symbol: 'BTCUSDT',
+    side: 'buy',
+    type: 'limit',
+    quantity: '0.00016',
+    limitPrice: '59200',
+    stopPrice: null,
+    valueEstimate: '9.472',
+    status: 'open',
+    refusalReason: null,
+    venueError: null,
+    venueOrderId: '7001',
+    venueStatus: 'NEW',
+    executedQuantity: '0',
+    cumulativeQuote: '0',
+    averagePrice: null,
+    cancelRequested: false,
+    check: null,
+    createdAt: T,
+    sentAt: T + 100,
+    updatedAt: T + 200,
+    source: 'auto',
+    setupId: 'setup-1',
+    decisionId: 'decision-1',
+    role: 'entry',
+    orderListId: null,
+    exit: null,
+    noExit: null,
+    ...over,
+  });
+  const filled = (over: Partial<TestnetOrder> = {}) =>
+    order({
+      status: 'filled',
+      venueStatus: 'FILLED',
+      executedQuantity: '0.00016',
+      cumulativeQuote: '9.4688',
+      averagePrice: '59180',
+      updatedAt: T + 5_000,
+      ...over,
+    });
+  const leg = (role: 'exit_stop' | 'exit_target' | 'exit_market', over: Partial<TestnetOrder> = {}) =>
+    order({
+      id: `${role}-1`,
+      clientOrderId: `${role}-1`,
+      side: 'sell',
+      type: role === 'exit_stop' ? 'stop_loss' : role === 'exit_target' ? 'limit_maker' : 'market',
+      quantity: '0.00015',
+      limitPrice: role === 'exit_target' ? '61000' : null,
+      stopPrice: role === 'exit_stop' ? '58000' : null,
+      role,
+      orderListId: role === 'exit_market' ? null : 'list-1',
+      status: 'filled',
+      executedQuantity: '0.00015',
+      cumulativeQuote: role === 'exit_target' ? '9.15' : '8.6985',
+      averagePrice: role === 'exit_target' ? '61000' : '57990',
+      updatedAt: T + 60_000,
+      ...over,
+    });
+  const sources = (o: TestnetOrder, processedAt = T + 60_000) =>
+    testnetAutoSources('owner-1', o, BTC, processedAt);
+  const events = (o: TestnetOrder) => sources(o).map((s) => s.kind === 'testnet_auto' && s.event);
+  const decision: Pick<AutoDecision, 'id' | 'setupId' | 'order' | 'testnet'> = {
+    id: 'decision-2',
+    setupId: 'setup-2',
+    order: { quantity: '0.000168', limitPrice: '59200', stop: '58000', target: '61000' },
+    testnet: { state: 'not_sent', reason: 'price_gap', orderId: null, priceGapPct: '1.25' },
+  };
+  const tn = rule({ kind: 'testnet_auto_order' }, { cooldownSec: 300 });
+
+  it('reads each step of an automatic trade from its orders, and nothing from manual ones', () => {
+    // A buy the test exchange has not acknowledged yet, or that ended unfilled, was never placed.
+    expect(events(order({ status: 'new', sentAt: null }))).toEqual([]);
+    expect(events(order({ status: 'sending' }))).toEqual([]);
+    expect(events(order({ status: 'cancelled' }))).toEqual([]);
+    expect(events(order({ status: 'not_placed' }))).toEqual([]);
+    expect(events(order())).toEqual(['placed']);
+    expect(events(order({ status: 'partially_filled', executedQuantity: '0.0001' }))).toEqual(['placed']);
+    // Read filled at once: placed and filled together, each its own alert.
+    expect(events(filled())).toEqual(['placed', 'filled']);
+    // Cancelled after a part fill (its setup ended): filled in part.
+    const part = sources(
+      filled({ status: 'cancelled', executedQuantity: '0.0001', averagePrice: '59190' }),
+    ).at(-1);
+    expect(part).toMatchObject({ event: 'filled', quantity: '0.0001', price: '59190', partial: true });
+    // No exit: the stop button, the kill switch, a refusal or too little bought.
+    expect(sources(filled({ noExit: 'stopped' })).at(-1)).toMatchObject({
+      event: 'no_exit',
+      reason: 'stopped',
+    });
+    // The exit's legs: the half that sold, or the market sell made instead; never the half that expired.
+    expect(events(leg('exit_stop'))).toEqual(['exit_stop']);
+    expect(events(leg('exit_target'))).toEqual(['exit_target']);
+    expect(events(leg('exit_market'))).toEqual(['exit_market']);
+    expect(events(leg('exit_target', { status: 'expired', executedQuantity: '0' }))).toEqual([]);
+    expect(events(leg('exit_target', { status: 'open', executedQuantity: '0' }))).toEqual([]);
+    // Placed by hand: not an automatic trade.
+    expect(events(filled({ source: 'manual', setupId: null, decisionId: null }))).toEqual([]);
+
+    expect(sources(order())[0]).toEqual({
+      kind: 'testnet_auto',
+      userId: 'owner-1',
+      instrument: BTC,
+      at: T + 100,
+      event: 'placed',
+      orderId: 'buy-1',
+      decisionId: 'decision-1',
+      setupId: 'setup-1',
+      side: 'buy',
+      quantity: '0.00016',
+      price: '59200',
+      partial: false,
+      reason: null,
+      processedAt: T + 60_000,
+    });
+  });
+
+  it('reads a buy that was not sent from its decision', () => {
+    expect(testnetNotSentSource('owner-1', decision, BTC, T + 1_500, T + 2_000)).toEqual({
+      kind: 'testnet_auto',
+      userId: 'owner-1',
+      instrument: BTC,
+      at: T + 1_500,
+      event: 'not_sent',
+      orderId: null,
+      decisionId: 'decision-2',
+      setupId: 'setup-2',
+      side: 'buy',
+      quantity: '0.000168',
+      price: '59200',
+      partial: false,
+      reason: 'price_gap',
+      processedAt: T + 2_000,
+    });
+    for (const testnet of [
+      null,
+      { state: 'pending' as const, reason: null, orderId: null, priceGapPct: null },
+      { state: 'sent' as const, reason: null, orderId: 'buy-1', priceGapPct: '0.01' },
+    ])
+      expect(testnetNotSentSource('owner-1', { ...decision, testnet }, BTC, T, T)).toBeNull();
+  });
+
+  it("fire for the owner's own trades only, once per order and step, or per decision when not sent", async () => {
+    const e = new AlertEvaluator();
+    const gate = new MemoryCooldown();
+    const fired: string[] = [];
+    const run = async (r: EvaluableRule, list: readonly AlertSource[]) => {
+      for (const s of list)
+        for (const { rule: hit, match } of e.evaluate([r], s))
+          if ((await decide(hit, match, e.memory, gate)) === 'fire') fired.push(match.dedupeKey);
+    };
+    const notSent = testnetNotSentSource('owner-1', decision, BTC, T, T)!;
+    // The order read as it moved on (open, then filled), again on a re-read, and its exit.
+    await run(tn, sources(order()));
+    await run(tn, sources(filled()));
+    await run(tn, sources(filled()));
+    await run(tn, [notSent, notSent]);
+    await run(tn, sources(leg('exit_target')));
+    // Another owner's trade, and the same steps under another owner's rule.
+    await run(tn, testnetAutoSources('someone-else', filled({ id: 'buy-2' }), BTC, T));
+    await run(rule({ kind: 'testnet_auto_order' }, { id: 'rule-2', ownerId: 'someone-else' }), [notSent]);
+    // Within the rule's 5-minute cooldown, yet every step fired: the cooldown counts per step.
+    expect(fired).toEqual([
+      'testnet-auto:buy-1:placed',
+      'testnet-auto:buy-1:filled',
+      'testnet-auto:decision-2:not_sent',
+      'testnet-auto:exit_target-1:exit_target',
+    ]);
+    // A practice rule never reads the test network, nor this rule practice orders.
+    expect(e.evaluate([rule({ kind: 'practice_auto_order' })], notSent)).toEqual([]);
+    expect(
+      e.evaluate([tn], {
+        kind: 'practice',
+        userId: 'owner-1',
+        instrument: BTC,
+        at: T,
+        event: 'auto_placed',
+        orderId: 'order-1',
+        side: 'buy',
+        quantity: '0.1',
+        price: '100',
+        processedAt: T,
+      }),
+    ).toEqual([]);
+    // The rule's scope applies: a Coinbase-only rule reads none of it.
+    expect(
+      e.evaluate([rule({ kind: 'testnet_auto_order' }, { scope: { venues: ['coinbase'] } })], notSent),
+    ).toEqual([]);
+  });
+
+  it('say what happened on the test network, on test funds, with its references', () => {
+    const e = new AlertEvaluator();
+    const said = (s: AlertSource) => {
+      const [hit] = e.evaluate([tn], s);
+      return hit ? [hit.match.title, hit.match.body] : null;
+    };
+    const [placed, done] = sources(filled());
+    expect(said(placed!)).toEqual([
+      'BTC · Binance BTC/USDT: automatic test-network buy placed',
+      'A limit buy of 0.00016 at 59200 on the test network, the copy of your automatic practice buy. Once it fills, the test exchange holds its stop and target. Test network: test funds, no real money.',
+    ]);
+    expect(said(done!)).toEqual([
+      'BTC · Binance BTC/USDT: automatic test-network buy filled',
+      'Bought 0.00016 at 59180 on average on the test network. Test network: test funds, no real money.',
+    ]);
+    expect(
+      said(sources(filled({ id: 'buy-3', status: 'cancelled', executedQuantity: '0.0001' })).at(-1)!)?.[1],
+    ).toBe(
+      'Bought 0.0001 at 59180 on average on the test network; the rest was cancelled. Test network: test funds, no real money.',
+    );
+    expect(said(sources(leg('exit_stop'))[0]!)).toEqual([
+      'BTC · Binance BTC/USDT: automatic test-network stop reached',
+      'Sold 0.00015 at 57990 on average on the test network. Test network: test funds, no real money.',
+    ]);
+    expect(said(sources(leg('exit_target'))[0]!)?.[0]).toBe(
+      'BTC · Binance BTC/USDT: automatic test-network target reached',
+    );
+    expect(said(sources(leg('exit_market'))[0]!)).toEqual([
+      'BTC · Binance BTC/USDT: automatic test-network exit sold at market',
+      'The test network refused the exit because its price had already passed the stop or the target, so it sold at market instead: 0.00015 at 57990 on average. Test network: test funds, no real money.',
+    ]);
+    expect(said(sources(filled({ id: 'buy-4', noExit: 'kill_switch' })).at(-1)!)).toEqual([
+      'BTC · Binance BTC/USDT: automatic test-network buy has no exit',
+      'Bought 0.00016 at 59180 on average on the test network. No exit: an admin stopped test-network orders. What was bought stays in your test balance. Test network: test funds, no real money.',
+    ]);
+    const notSent = testnetNotSentSource('owner-1', decision, BTC, T, T)!;
+    expect(said(notSent)).toEqual([
+      'BTC · Binance BTC/USDT: automatic buy not sent to the test network',
+      'Not sent to the test network: the test network’s price was more than 1 % from the live market’s. Your automatic practice buy of 0.000168 at 59200 is on the practice account only. Test network: test funds, no real money.',
+    ]);
+    // A reason the contracts do not list yet is still said, as it is.
+    expect(
+      said(
+        testnetNotSentSource(
+          'owner-1',
+          {
+            ...decision,
+            id: 'decision-3',
+            order: null,
+            testnet: { ...decision.testnet!, reason: 'unknown_x' },
+          },
+          BTC,
+          T,
+          T,
+        )!,
+      )?.[1],
+    ).toBe(
+      'Not sent to the test network: unknown_x. Your automatic practice buy is on the practice account only. Test network: test funds, no real money.',
+    );
+
+    const [hit] = new AlertEvaluator().evaluate([tn], notSent);
+    expect(hit?.match).toMatchObject({
+      subject: 'decision-2:not_sent',
+      instrumentId: BTC.id,
+      sourceRefs: {
+        instrumentId: BTC.id,
+        event: 'not_sent',
+        testnetOrderId: null,
+        decisionId: 'decision-2',
+        setupId: 'setup-2',
+        reason: 'price_gap',
+      },
+      late: false,
+    });
+    // Read long after it happened (the analyzer catching up): labelled late.
+    expect(isLate(sources(order(), T + 100 + LATE_AFTER_MS + 1)[0]!)).toBe(true);
+    expect(isLate(sources(order(), T + 100 + LATE_AFTER_MS)[0]!)).toBe(false);
   });
 });

@@ -567,7 +567,7 @@ Approved 2026-11-22 (decision T5 of [proposal 001](../proposals/001-trading.md),
 
 ## 23. Automatic trading on the test network (Phase 17)
 
-Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trading.md), REQUIREMENTS revision 8). Planned; the details go in ADR 028 at the start of Phase 17.
+Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trading.md), REQUIREMENTS revision 8); built in Phase 17. Details in [ADR 028](../adr/028-automatic-test-network-orders.md).
 
 - **What it is.** For each user who switches it on, every automatic practice buy (§21, Phase 16) is also placed on Binance's Spot Test Network (§22), and the test exchange holds its exit. The practice trader's rules decide; nothing new decides.
 - **Where it runs.** In the broker, which already has both parts under one lease: the auto-trader hands each automatic buy it places to the test-network desk. The auto-trader's decisions stay pure and replayable; the desk's part goes through the same state machine, journal and reconciliation as a manual test-network order.

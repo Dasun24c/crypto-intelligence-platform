@@ -9,6 +9,7 @@ import {
   TestnetFillMessageSchema,
   type TestnetOrder,
   TestnetOrderMessageSchema,
+  TestnetOrderSchema,
   type TestnetOverview,
   TestnetOverviewSchema,
   type TestnetPair,
@@ -17,10 +18,13 @@ import {
 import { ApiError } from '../api/client.js';
 import { useSession } from '../session.js';
 import { useChannel } from './hooks.js';
+import { PRACTICE_KEYS } from './practice.js';
 
 /**
  * The signed-in user's test-network account (Phase 15, ADR 027): REST for the state, and the
  * `practice` channel's `testnet.*` messages for every change after, which refresh what they touch.
+ * Since Phase 17 (ADR 028) the page also shows the switch of automatic trading on the test network,
+ * which `practice.automatic` messages refresh.
  */
 export const TESTNET_KEYS = {
   all: ['testnet'],
@@ -34,6 +38,15 @@ export const TESTNET_KEYS = {
 } as const;
 
 const PAGE = 50;
+
+/**
+ * An order as the contract reads it, with the defaults of the fields a server from before Phase 17
+ * leaves out (`source` manual, `role` entry, no exit); one that does not read is kept as it came.
+ */
+function readOrder(raw: TestnetOrder): TestnetOrder {
+  const parsed = TestnetOrderSchema.safeParse(raw);
+  return parsed.success ? parsed.data : raw;
+}
 
 export function useTestnetOverview() {
   const { client } = useSession();
@@ -91,8 +104,9 @@ export function useTestnetOpenOrders(enabled: boolean) {
   return useQuery({
     queryKey: TESTNET_KEYS.open,
     queryFn: async () =>
-      (await client.request<Page<TestnetOrder>>('GET', '/api/v1/testnet/orders?status=open&limit=1000'))
-        .items,
+      (
+        await client.request<Page<TestnetOrder>>('GET', '/api/v1/testnet/orders?status=open&limit=1000')
+      ).items.map(readOrder),
     enabled,
   });
 }
@@ -102,11 +116,13 @@ export function useTestnetHistory(enabled: boolean) {
   return useInfiniteQuery({
     queryKey: TESTNET_KEYS.history,
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam }) =>
-      client.request<Page<TestnetOrder>>(
+    queryFn: async ({ pageParam }) => {
+      const page = await client.request<Page<TestnetOrder>>(
         'GET',
         `/api/v1/testnet/orders?status=all&limit=${PAGE}${pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ''}`,
-      ),
+      );
+      return { ...page, items: page.items.map(readOrder) };
+    },
     getNextPageParam: (last) => last.nextCursor,
     enabled,
   });
@@ -130,7 +146,8 @@ export function useTestnetFills(enabled: boolean) {
 /** Puts an order the client was told about into the lists, so they show it before they are read again. */
 export function useApplyTestnetOrder() {
   const queryClient = useQueryClient();
-  return (order: TestnetOrder) => {
+  return (answer: TestnetOrder) => {
+    const order = readOrder(answer);
     queryClient.setQueryData<TestnetOrder[]>(TESTNET_KEYS.open, (prev) => {
       if (!prev) return prev;
       const rest = prev.filter((o) => o.id !== order.id);
@@ -144,7 +161,9 @@ export function useApplyTestnetOrder() {
 /**
  * Follows the `practice` channel's test-network messages while the page is shown. `onFill` hears each
  * new fill and `onReset` a reset of the test network (not those replayed after a reconnect), for an
- * announcement. A reconnect's snapshot reads everything again.
+ * announcement. A reconnect's snapshot reads everything again. Automatic trading's messages (a
+ * decision, a pause, a stop) read its state again, for the switch of automatic trading on the test
+ * network.
  */
 export function useTestnetChannel(
   onFill?: (fill: TestnetFill, order: TestnetOrder) => void,
@@ -156,9 +175,11 @@ export function useTestnetChannel(
     for (const key of keys) void queryClient.invalidateQueries({ queryKey: key });
   };
   useChannel(channels.practice, {
-    onSnapshot: () => refresh(TESTNET_KEYS.all),
+    onSnapshot: () => refresh(TESTNET_KEYS.all, PRACTICE_KEYS.automatic),
     onMessage: (message, meta) => {
-      if (message.type === 'testnet.order') {
+      if (message.type === 'practice.automatic') {
+        refresh(PRACTICE_KEYS.automatic);
+      } else if (message.type === 'testnet.order') {
         const m = TestnetOrderMessageSchema.safeParse(message.data);
         if (m.success) applyOrder(m.data.order);
         refresh(TESTNET_KEYS.open, TESTNET_KEYS.account);

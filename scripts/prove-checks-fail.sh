@@ -45,6 +45,12 @@ prove "No-trading check: production address in the adapter" apps/broker/src/test
   "export const base = 'https://api.binance.com';" "pnpm check:no-trading"
 prove "No-trading check: test-network host outside the adapter" packages/contracts/src/zz-host.ts \
   "export const base = 'https://testnet.binance.vision';" "pnpm check:no-trading"
+# Phase 17 (criterion 17.9): the order-list endpoint of the automatic exits, anywhere but the
+# adapter, and a production order-list endpoint even in the adapter.
+prove "No-trading check: order-list endpoint outside the test-network adapter" apps/broker/src/zz-list.ts \
+  "export const path = '/api/v3/orderList/oco';" "pnpm check:no-trading"
+prove "No-trading check: production order-list endpoint in the adapter" apps/broker/src/testnet/zz-list.ts \
+  "export const url = 'https://api.binance.com/api/v3/orderList/oco';" "pnpm check:no-trading"
 prove "Playwright smoke" e2e/tests/zz-fail.spec.ts \
   "import { expect, test } from '@playwright/test'; test('fails on purpose', async ({ page }) => { await page.goto('/'); await expect(page.getByRole('heading', { name: 'Not on this page' })).toBeVisible({ timeout: 2000 }); });" \
   "pnpm e2e --grep 'fails on purpose'"
