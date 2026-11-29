@@ -118,9 +118,17 @@ describe('automatic practice trading contracts (Phase 16)', () => {
       rules({ dailyLossPct: 11 }),
       rules({ venue: 'kraken' }),
       rules({ instrumentIds: ['not-a-uuid'] }),
-      rules({ leverage: 2 }), // spot only, and nothing unknown
+      // Revision 9 lets futures rules carry a leverage of 1–5 and directions; nothing else is known.
+      rules({ leverage: 6 }),
+      rules({ leverage: 0 }),
+      rules({ directions: [] }),
+      rules({ directions: ['sideways'] }),
+      rules({ margin: 'cross' }),
     ])
       expect(AutoRulesSchema.safeParse(r).success).toBe(false);
+    expect(AutoRulesSchema.safeParse(rules({ leverage: 5, directions: ['long', 'short'] })).success).toBe(
+      true,
+    );
     expect(UpdateAutoRulesRequestSchema.safeParse({ version: 3, rules: rules() }).success).toBe(true);
     expect(UpdateAutoRulesRequestSchema.safeParse({ rules: rules() }).success).toBe(false);
     expect(AutoSwitchOnRequestSchema.safeParse({ version: 0 }).success).toBe(true);

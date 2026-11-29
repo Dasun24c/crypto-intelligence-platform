@@ -116,6 +116,7 @@ function order(n: number, extra: Partial<TestnetOrder> = {}): TestnetOrder {
 /** The user's automatic trading (Phase 16), with the test-network copy (Phase 17) off but available. */
 function strategy(testnet: Partial<PracticeStrategy['testnet']> = {}, version = 3): PracticeStrategy {
   return {
+    kind: 'spot',
     enabled: true,
     rules: DEFAULT_AUTO_RULES,
     version,

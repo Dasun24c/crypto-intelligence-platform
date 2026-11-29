@@ -6,6 +6,7 @@ import {
   type LargeTrade,
   PracticeAutomaticMessageSchema,
   PracticeOrderMessageSchema,
+  PracticePositionMessageSchema,
   type SetupTransitionMessage,
   type SmcEventMessage,
   type StructureEvent,
@@ -249,12 +250,25 @@ export function fromPracticeEvent(
   if (!userId) return [];
   if (type === 'practice.automatic') return fromAutomatic(userId, data, ctx);
   if (type === 'testnet.order') return fromTestnetOrder(userId, data, ctx);
+  if (type === 'practice.position') return fromPosition(userId, data, ctx);
   if (type !== 'practice.order') return [];
   const parsed = PracticeOrderMessageSchema.safeParse(data);
   if (!parsed.success) return [];
   const o = parsed.data.order;
+  // A liquidation's own order raises nothing: its position's message does (Phase 18).
+  if (o.source === 'liquidation') return [];
   const instrument = ctx.ref(o.instrumentId);
   if (!instrument || o.averagePrice === null || dec(o.filledQuantity).lte(0)) return [];
+  // A futures order (ADR 029): an opening order carries its leverage, a close or exit is reduce-only.
+  const futures =
+    o.reduceOnly || o.leverage !== null
+      ? {
+          // An opening buy is a long and a reducing buy closes a short; sells the other way round.
+          position: (o.side === 'buy') !== o.reduceOnly ? ('long' as const) : ('short' as const),
+          reduceOnly: o.reduceOnly,
+          leverage: o.leverage,
+        }
+      : null;
   const event =
     o.type === 'stop'
       ? 'stop_filled'
@@ -276,6 +290,31 @@ export function fromPracticeEvent(
       quantity: o.filledQuantity,
       price: o.averagePrice,
       processedAt: ctx.processedAt,
+      ...(futures ? { futures } : {}),
+    },
+  ];
+}
+
+/** A futures position that was liquidated (Phase 18): one alert source for its owner. */
+function fromPosition(userId: string, data: unknown, ctx: PracticeEventContext): AlertSource[] {
+  const parsed = PracticePositionMessageSchema.safeParse(data);
+  if (!parsed.success || parsed.data.position.status !== 'liquidated') return [];
+  const p = parsed.data.position;
+  const instrument = ctx.ref(p.instrumentId);
+  if (!instrument) return [];
+  return [
+    {
+      kind: 'practice',
+      userId,
+      instrument,
+      at: p.closedAt ?? p.openedAt,
+      event: 'liquidated',
+      orderId: p.id,
+      side: p.side === 'long' ? 'sell' : 'buy',
+      quantity: p.quantity,
+      price: p.liquidationPrice,
+      processedAt: ctx.processedAt,
+      futures: { position: p.side, reduceOnly: true, leverage: p.leverage },
     },
   ];
 }
@@ -303,6 +342,8 @@ function fromAutomatic(userId: string, data: unknown, ctx: PracticeEventContext)
   const sources: AlertSource[] = [];
   // The test-network desk publishes the decision again when it takes the copy up: the buy's own
   // alert is then a repeat, which its dedupe key drops.
+  // An automatic futures decision (ADR 029) opens a long with a buy or a short with a sell.
+  const short = decision.kind === 'futures' && decision.direction === 'short';
   if (decision.orderId && decision.order)
     sources.push({
       kind: 'practice',
@@ -311,10 +352,19 @@ function fromAutomatic(userId: string, data: unknown, ctx: PracticeEventContext)
       at: decision.decidedAt,
       event: 'auto_placed',
       orderId: decision.orderId,
-      side: 'buy',
+      side: short ? 'sell' : 'buy',
       quantity: decision.order.quantity,
       price: decision.order.limitPrice,
       processedAt: ctx.processedAt,
+      ...(decision.kind === 'futures'
+        ? {
+            futures: {
+              position: short ? ('short' as const) : ('long' as const),
+              reduceOnly: false,
+              leverage: null,
+            },
+          }
+        : {}),
     });
   const notSent = testnetNotSentSource(userId, decision, instrument, ctx.writtenAt, ctx.processedAt);
   if (notSent) sources.push(notSent);

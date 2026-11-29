@@ -517,25 +517,30 @@ describe('admin: limits and the kill switch (TRD-16)', () => {
 describe('automatic orders and their exits (ADR 028, Phase 17)', () => {
   const BTC = '019a6f00-0000-7000-8000-000000000001';
 
-  /** The user's automatic trading with its copy on the test network switched on. */
+  /**
+   * The user's automatic (spot) trading with its copy on the test network switched on. A user has
+   * one strategy of each kind since Phase 18 (migration 0019); only the spot one copies.
+   */
   async function strategyWithCopy(userId: string): Promise<string> {
     await owner
       .insertInto('trading.strategies')
       .values({
         id: randomUUID(),
         user_id: userId,
+        kind: 'spot',
         enabled: true,
         rules: DEFAULT_AUTO_RULES,
         version: 2,
         testnet_enabled: true,
         updated_by: userId,
       })
-      .onConflict((oc) => oc.column('user_id').doNothing())
+      .onConflict((oc) => oc.columns(['user_id', 'kind']).doNothing())
       .execute();
     const row = await owner
       .selectFrom('trading.strategies')
       .select('id')
       .where('user_id', '=', userId)
+      .where('kind', '=', 'spot')
       .executeTakeFirstOrThrow();
     return row.id;
   }

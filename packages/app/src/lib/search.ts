@@ -78,6 +78,19 @@ export function readPracticeSearch(search: unknown): PracticeSearch {
   return out;
 }
 
+/**
+ * `/practice/futures?instrument&setup&side&quantity&limit&stop&target`: a futures ticket that
+ * "Practise this setup" filled in (Phase 18): a short on a bearish setup, a long on a bullish one.
+ */
+export interface FuturesSearch extends PracticeSearch {
+  side?: 'long' | 'short';
+}
+
+export function readFuturesSearch(search: unknown): FuturesSearch {
+  const side = ((search ?? {}) as Record<string, unknown>)['side'];
+  return { ...readPracticeSearch(search), ...(side === 'long' || side === 'short' ? { side } : {}) };
+}
+
 /** `/ai?analysis&instrument&setup&reason`: an analysis to open, or a request to prefill (a setup review). */
 export interface AiSearch {
   analysis?: string;

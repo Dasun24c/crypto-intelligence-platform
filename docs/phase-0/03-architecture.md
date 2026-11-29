@@ -595,3 +595,24 @@ Approved 2026-11-25 ([proposal 005](../proposals/005-simulated-futures-long-and-
   - Its stop control cancels unfilled entries and keeps the open positions' stops and targets. "Close all" closes those positions through the engine.
 - **The test network is untouched.** The test-network desk takes only spot strategies' buys, and a futures decision is never handed to it. `pnpm check:no-trading` is unchanged.
 - **Data.** Practice accounts gain a kind. There is a new positions table, with order columns (reduce only, leverage), ledger reasons (margin, realised result, liquidation), strategy columns (kind, directions, leverage) and the decision's direction. Details are in the [data model](05-data-model.md).
+
+> **As built in Phase 18** ([ADR 029](../adr/029-simulated-futures.md)):
+>
+> **In the engine**
+>
+> - **`FuturesBook`** (`packages/paper-engine/src/futures.ts`) holds the futures accounts, their live orders and their open positions. `PaperEngine` hands it every call for a futures account and merges its changes into one input's outputs, which gain `positions`. The engines share one arrival counter. A spot input's outputs are exactly what they were.
+> - **On a trade**, liquidations go first, then resting limits and targets, then stops. A liquidation's market order is made by the engine (`liquidation: true`), and its fills are flagged `liquidation`.
+> - **The auto-trader** runs a futures strategy through its own decider (`decideFutures`), stop (`stopFutures`) and `closeAll`. Spot strategies take the Phase 16 path unchanged, and their digest lines keep their shape. A futures decision line ends with its side.
+>
+> **In the broker**
+>
+> - It loads the open positions with the accounts and journals them in its `load` entry. Its configuration entries carry the futures fees and the maintenance margin rate.
+> - It reads `close_auto` (journal kind `close_all`, with each pair's market as read).
+> - It inserts the engine's liquidation orders before applying an input's changes, and upserts its positions.
+> - It publishes `practice.position`. Spot messages keep their old shape: `kind` and `direction` go only on futures ones.
+>
+> **The api, the app and alerts**
+>
+> - **The api** serves `/practice/futures/*` and `/practice/automatic/futures/*` ([API contracts](06-api-contracts.md)). Every spot query reads spot accounts and strategies only.
+> - **The app** has a "Futures (simulated)" tab (`/practice/futures`) with the ticket, its confirmation, the account, positions, orders, history and the automatic futures card. "Practise this setup" offers a futures short on a bearish setup, and a futures long beside the spot buy on a bullish one.
+> - **Alerts:** `practice_exit` also covers `liquidation`; fills, exits and automatic orders on futures say long, short or closed.

@@ -252,6 +252,35 @@ const ENDPOINTS: Endpoint[] = [
   // validation (400) after the guard; switching off with nothing on changes nothing.
   { method: 'POST', path: '/api/v1/practice/automatic/testnet/on', policy: 'practice.own', body: {} },
   { method: 'POST', path: '/api/v1/practice/automatic/testnet/off', policy: 'practice.own' },
+  // Phase 18: simulated futures on the user's own futures account, and automatic futures trading
+  // (every role). Empty bodies fail validation (400) after the guard; stopping or closing with
+  // nothing automatic changes nothing.
+  { method: 'GET', path: '/api/v1/practice/futures/account', policy: 'practice.own' },
+  { method: 'POST', path: '/api/v1/practice/futures/account/reset', policy: 'practice.own', body: {} },
+  { method: 'GET', path: '/api/v1/practice/futures/positions', policy: 'practice.own' },
+  {
+    method: 'POST',
+    path: `/api/v1/practice/futures/positions/${NOBODY}/close`,
+    policy: 'practice.own',
+    body: {},
+    route: '/api/v1/practice/futures/positions/:id/close',
+  },
+  { method: 'GET', path: '/api/v1/practice/futures/orders', policy: 'practice.own' },
+  { method: 'POST', path: '/api/v1/practice/futures/orders', policy: 'practice.own', body: {} },
+  {
+    method: 'POST',
+    path: `/api/v1/practice/futures/orders/${NOBODY}/cancel`,
+    policy: 'practice.own',
+    route: '/api/v1/practice/futures/orders/:id/cancel',
+  },
+  { method: 'GET', path: '/api/v1/practice/futures/fills', policy: 'practice.own' },
+  { method: 'GET', path: '/api/v1/practice/automatic/futures', policy: 'practice.own' },
+  { method: 'PUT', path: '/api/v1/practice/automatic/futures', policy: 'practice.own', body: {} },
+  { method: 'POST', path: '/api/v1/practice/automatic/futures/on', policy: 'practice.own', body: {} },
+  { method: 'POST', path: '/api/v1/practice/automatic/futures/off', policy: 'practice.own' },
+  { method: 'POST', path: '/api/v1/practice/automatic/futures/stop', policy: 'practice.own' },
+  { method: 'POST', path: '/api/v1/practice/automatic/futures/close-all', policy: 'practice.own' },
+  { method: 'GET', path: '/api/v1/practice/automatic/futures/decisions', policy: 'practice.own' },
   { method: 'GET', path: '/api/v1/admin/settings/practice', policy: 'settings.manage' },
   { method: 'PUT', path: '/api/v1/admin/settings/practice', policy: 'settings.manage', body: {} },
   // Phase 15: the test network, on the user's own test-network account (every role); its limits and

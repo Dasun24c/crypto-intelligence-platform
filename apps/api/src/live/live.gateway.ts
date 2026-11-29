@@ -88,6 +88,8 @@ const USER_CHANNELS = {
       'practice.fill',
       'practice.account',
       'practice.automatic',
+      // Simulated futures (Phase 18, ADR 029): a position that opened, changed, closed or was liquidated.
+      'practice.position',
       // The test network (Phase 15, ADR 027): the user's orders, fills, balances and connection.
       'testnet.order',
       'testnet.fill',
@@ -741,8 +743,8 @@ export function toEnvelope(seq: string, fields: string[]): Envelope | null {
 /**
  * An entry of a per-user stream (`type`, `user`, `data`) as the envelope of its user's channel:
  * `alerts` (`alert.fired`, `notification.read`; ADR 020) or `practice` (`practice.order`,
- * `practice.fill`, `practice.account`; ADR 021; `practice.automatic`, ADR 022; `testnet.*`, ADR 027). Null for a type the
- * channel does not carry.
+ * `practice.fill`, `practice.account`; ADR 021; `practice.automatic`, ADR 022; `testnet.*`, ADR 027;
+ * `practice.position`, ADR 029). Null for a type the channel does not carry.
  */
 export function toUserEnvelope(
   ch: UserChannel,

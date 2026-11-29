@@ -115,6 +115,7 @@ export interface Database {
   'trading.strategies': TradingStrategiesTable;
   'trading.auto_decisions': TradingAutoDecisionsTable;
   'trading.auto_days': TradingAutoDaysTable;
+  'trading.positions': TradingPositionsTable;
   'trading.testnet_keys': TestnetKeysTable;
   'trading.testnet_orders': TestnetOrdersTable;
   'trading.testnet_order_lists': TestnetOrderListsTable;
@@ -430,6 +431,8 @@ export interface TradingAccountsTable {
   id: string;
   user_id: string;
   venue_id: Venue;
+  /** `futures`: the simulated futures account (migration 0019, ADR 029). */
+  kind: Generated<'spot' | 'futures'>;
   starting_balances: ColumnType<Record<string, string>, Record<string, string>, Record<string, string>>;
   reset_epoch: Generated<number>;
   created_at: Generated<Date>;
@@ -456,14 +459,38 @@ export interface TradingOrdersTable {
   reserved: ColumnType<string, string | undefined, string>;
   parent_id: string | null;
   oco_group: string | null;
-  source: 'manual' | 'setup' | 'auto';
+  /** `liquidation`: made by the engine to close a liquidated futures position (migration 0019). */
+  source: 'manual' | 'setup' | 'auto' | 'liquidation';
   setup_id: string | null;
   underlying_closed: Generated<boolean>;
   reset_epoch: number;
   seq: ColumnType<string | null, string | number | null | undefined, string | number | null>;
   accepted_after: string | null;
   fill_count: Generated<number>;
+  /** Futures (migration 0019): it only reduces a position; an opening order's leverage. */
+  reduce_only: Generated<boolean>;
+  leverage: number | null;
   created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+/** A simulated futures position (migration 0019, ADR 029); at most one open per account and pair. */
+export interface TradingPositionsTable {
+  id: string;
+  account_id: string;
+  instrument_id: string;
+  reset_epoch: number;
+  side: 'long' | 'short';
+  quantity: string;
+  entry_price: string;
+  leverage: number;
+  margin: string;
+  liquidation_price: string;
+  status: 'open' | 'closed' | 'liquidated';
+  realised: ColumnType<string, string | undefined, string>;
+  fees: ColumnType<string, string | undefined, string>;
+  opened_at: Date;
+  closed_at: Date | null;
   updated_at: Generated<Date>;
 }
 
@@ -492,7 +519,8 @@ export interface TradingLedgerTable {
   reset_epoch: number;
   asset: string;
   amount: string;
-  reason: 'start' | 'reserve' | 'release' | 'fill' | 'fee';
+  /** `margin`, `realised` and `liquidation`: futures accounts (migration 0019). */
+  reason: 'start' | 'reserve' | 'release' | 'fill' | 'fee' | 'margin' | 'realised' | 'liquidation';
   order_id: string | null;
   fill_id: string | null;
   created_at: Generated<Date>;
@@ -502,7 +530,7 @@ export interface TradingLedgerTable {
 export interface TradingJournalTable {
   seq: Generated<string>;
   at: Generated<Date>;
-  kind: 'load' | 'place' | 'cancel' | 'reset' | 'trade' | 'setup' | 'strategy';
+  kind: 'load' | 'place' | 'cancel' | 'reset' | 'trade' | 'setup' | 'strategy' | 'close_all';
   input: ColumnType<Json, Json, Json>;
   fills: ColumnType<string[], string[] | undefined, string[]>;
   /** The auto-trader's digest lines (migration 0013). */
@@ -610,6 +638,8 @@ export interface OnchainCursorsTable {
 export interface TradingStrategiesTable {
   id: string;
   user_id: string;
+  /** `futures`: automatic futures trading (migration 0019); one strategy per user and kind. */
+  kind: Generated<'spot' | 'futures'>;
   enabled: Generated<boolean>;
   rules: ColumnType<Json, Json, Json>;
   version: Generated<number>;
@@ -644,6 +674,12 @@ export interface TradingAutoDecisionsTable {
   testnet_live_price: string | null;
   price_gap_pct: string | null;
   testnet_decided_at: Date | null;
+  /** A futures decision's side (migration 0019). */
+  direction: ColumnType<
+    'long' | 'short' | null,
+    'long' | 'short' | null | undefined,
+    'long' | 'short' | null
+  >;
   created_at: Generated<Date>;
 }
 
@@ -1110,6 +1146,7 @@ export type TradingStrategyRow = Selectable<TradingStrategiesTable>;
 export type TradingAutoDecisionRow = Selectable<TradingAutoDecisionsTable>;
 export type NewTradingAutoDecision = Insertable<TradingAutoDecisionsTable>;
 export type TradingAutoDayRow = Selectable<TradingAutoDaysTable>;
+export type TradingPositionRow = Selectable<TradingPositionsTable>;
 export type TestnetKeyRow = Selectable<TestnetKeysTable>;
 export type TestnetOrderRow = Selectable<TestnetOrdersTable>;
 export type NewTestnetOrder = Insertable<TestnetOrdersTable>;

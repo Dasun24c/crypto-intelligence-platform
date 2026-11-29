@@ -62,6 +62,8 @@ const decision = (over: Partial<AutoDecision> = {}): AutoDecision => ({
   order: { quantity: '0.000168', limitPrice: '59200', stop: '58000', target: '61000' },
   strategyVersion: 3,
   decidedAt: T,
+  kind: 'spot',
+  direction: null,
   testnet: null,
   ...over,
 });
@@ -167,5 +169,111 @@ describe('practice:events entries as alert sources', () => {
         asset: 'USDT',
       }),
     ).toEqual(['practice_pause']);
+  });
+});
+
+describe('practice:events from simulated futures (Phase 18, ADR 029)', () => {
+  const sources = (type: string, data: unknown) => fromPracticeEvent(type, OWNER, data, ctx);
+  const futuresOrder = (over: Record<string, unknown> = {}) => ({
+    order: {
+      id: '019a6f00-0000-7000-8000-0000000000f1',
+      clientOrderId: 'c-futures-1',
+      venue: 'binance',
+      instrumentId: BTC.id,
+      side: 'sell',
+      type: 'market',
+      quantity: '0.5',
+      limitPrice: null,
+      stopPrice: null,
+      filledQuantity: '0.5',
+      averagePrice: '100',
+      status: 'filled',
+      refusalReason: null,
+      parentId: null,
+      ocoGroup: null,
+      source: 'manual',
+      setupId: null,
+      underlyingClosed: false,
+      reduceOnly: false,
+      leverage: 3,
+      createdAt: T,
+      updatedAt: T,
+      ...over,
+    },
+  });
+  const position = (status: 'open' | 'liquidated') => ({
+    position: {
+      id: '019a6f00-0000-7000-8000-0000000000f9',
+      accountId: '019a6f00-0000-7000-8000-0000000000fa',
+      venue: 'binance',
+      instrumentId: BTC.id,
+      side: 'long',
+      quantity: status === 'open' ? '1' : '0',
+      entryPrice: '100',
+      leverage: 5,
+      margin: status === 'open' ? '20' : '0',
+      liquidationPrice: '80.402010050251',
+      status,
+      realisedPnl: '-20',
+      fees: '0.09',
+      lastPrice: null,
+      unrealisedPnl: null,
+      openedAt: T,
+      closedAt: status === 'open' ? null : T + 60_000,
+    },
+  });
+
+  it('an opening sell is a short, a reducing buy closes one, and each says its leverage', () => {
+    expect(sources('practice.order', futuresOrder())).toEqual([
+      expect.objectContaining({
+        event: 'order_done',
+        side: 'sell',
+        futures: { position: 'short', reduceOnly: false, leverage: 3 },
+      }),
+    ]);
+    expect(
+      sources('practice.order', futuresOrder({ side: 'buy', reduceOnly: true, leverage: null })),
+    ).toEqual([
+      expect.objectContaining({
+        event: 'order_done',
+        futures: { position: 'short', reduceOnly: true, leverage: null },
+      }),
+    ]);
+    // A spot order carries no futures part.
+    expect(sources('practice.order', futuresOrder({ side: 'buy', leverage: null }))[0]).not.toHaveProperty(
+      'futures',
+    );
+  });
+
+  it('a liquidated position raises one source; its engine-made order and open positions raise none', () => {
+    expect(sources('practice.position', position('liquidated'))).toEqual([
+      expect.objectContaining({
+        kind: 'practice',
+        event: 'liquidated',
+        orderId: '019a6f00-0000-7000-8000-0000000000f9',
+        side: 'sell',
+        price: '80.402010050251',
+        futures: { position: 'long', reduceOnly: true, leverage: 5 },
+      }),
+    ]);
+    expect(sources('practice.position', position('open'))).toEqual([]);
+    expect(
+      sources('practice.order', futuresOrder({ source: 'liquidation', reduceOnly: true, leverage: null })),
+    ).toEqual([]);
+  });
+
+  it('an automatic futures short is placed with a sell', () => {
+    expect(
+      sources('practice.automatic', {
+        event: 'decision',
+        decision: decision({ kind: 'futures', direction: 'short' }),
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        event: 'auto_placed',
+        side: 'sell',
+        futures: { position: 'short', reduceOnly: false, leverage: null },
+      }),
+    ]);
   });
 });

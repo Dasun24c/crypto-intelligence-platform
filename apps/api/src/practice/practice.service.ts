@@ -7,6 +7,7 @@ import {
   MAX_OPEN_PRACTICE_ORDERS,
   type PlacePracticeOrderRequest,
   type PracticeAccount,
+  type PracticeAccountKind,
   type PracticeOrder,
   type PracticeSettings,
   REFUSAL_TEXT,
@@ -48,25 +49,34 @@ const COMMANDS_MAXLEN = '100000';
 const SETTLE_WAIT_MS = 2_000;
 const SETTLE_POLL_MS = 50;
 
-type InstrumentRow = Pick<
+const INSTRUMENT_COLUMNS = [
+  'id',
+  'venue_id',
+  'base_asset',
+  'quote_asset',
+  'underlying_calendar_id',
+  'role',
+  'enabled',
+  'venue_status',
+  'price_tick',
+  'qty_step',
+  'min_notional',
+] as const;
+export type InstrumentRow = Pick<
   Selectable<Database['market.instruments']>,
-  | 'id'
-  | 'venue_id'
-  | 'base_asset'
-  | 'quote_asset'
-  | 'underlying_calendar_id'
-  | 'role'
-  | 'enabled'
-  | 'venue_status'
-  | 'price_tick'
-  | 'qty_step'
-  | 'min_notional'
+  (typeof INSTRUMENT_COLUMNS)[number]
 >;
 
 /** Who asked, for the audit log. */
 export interface RequestMeta {
   ip: string | null;
   userAgent: string | null;
+}
+
+/** Why the checks refused an order, as the user reads it. */
+export interface Refusal {
+  reason: RefusalReason;
+  detail: string;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -77,6 +87,10 @@ const isLive = (status: string) => (LIVE_ORDER_STATUSES as readonly string[]).in
  * before accepting it (the pair's data, the venue's rules and the balance), stores it as submitted,
  * or as refused with the reason, and appends a command for the broker, which takes it up and fills
  * it from the live market. Nothing here reaches an exchange.
+ *
+ * Simulated futures orders (ADR 029, `FuturesService`) are checked, stored and handed to the broker
+ * the same way, so they share the building blocks below: the rate limit, the pair's data and book,
+ * the commands, the cancel and the reset.
  */
 @Injectable()
 export class PracticeService {
@@ -100,44 +114,13 @@ export class PracticeService {
     body: PlacePracticeOrderRequest,
     meta: RequestMeta,
   ): Promise<{ order: PracticeOrder; created: boolean }> {
-    const decision = await this.limiter.take(`practice-orders:${user.id}`, ORDER_LIMIT, this.clock());
-    if (!decision.allowed)
-      throw new ProblemError('RATE_LIMITED', 'At most 5 practice orders per second.', {
-        headers: { 'retry-after': String(decision.retryAfterSeconds) },
-      });
+    await this.throttle(user.id);
 
     const existing = await this.repo.orderByClientId(user.id, body.clientOrderId);
     if (existing) return { order: sameOrder(existing, body), created: false };
 
-    const instrument = await this.db
-      .selectFrom('market.instruments')
-      .select([
-        'id',
-        'venue_id',
-        'base_asset',
-        'quote_asset',
-        'underlying_calendar_id',
-        'role',
-        'enabled',
-        'venue_status',
-        'price_tick',
-        'qty_step',
-        'min_notional',
-      ])
-      .where('id', '=', body.instrumentId)
-      .executeTakeFirst();
-    if (!instrument) throw new ProblemError('NOT_FOUND', 'Unknown instrument.');
-    if (body.setupId) {
-      const setup = await this.db
-        .selectFrom('analysis.setups')
-        .select('instrument_id')
-        .where('id', '=', body.setupId)
-        .executeTakeFirst();
-      if (setup?.instrument_id !== instrument.id)
-        throw new ProblemError('VALIDATION_FAILED', 'That setup is not on this pair.', {
-          errors: [{ path: 'setupId', message: 'Unknown setup for this pair.' }],
-        });
-    }
+    const instrument = await this.instrument(body.instrumentId);
+    if (body.setupId) await this.checkSetup(body.setupId, instrument.id);
 
     const account = (await this.repo.accountRows(user.id)).find((a) => a.venue_id === instrument.venue_id);
     if (!account) throw new ProblemError('INTERNAL', 'No practice account for this venue.');
@@ -197,7 +180,7 @@ export class PracticeService {
             })
             .execute();
         await this.audit.record(
-          event(user, meta, refusal ? 'practice_order.refused' : 'practice_order.placed', id, {
+          orderEvent(user, meta, refusal ? 'practice_order.refused' : 'practice_order.placed', id, {
             venue: instrument.venue_id,
             instrumentId: instrument.id,
             side: body.side,
@@ -228,28 +211,32 @@ export class PracticeService {
 
   /**
    * Asks the broker to cancel what is left of an order (an attached stop or target takes its pair
-   * with it). Waits briefly for the broker; `settled` is false when it has not applied it yet, and
-   * the `practice` channel brings the outcome.
+   * with it), on an account of that kind: a spot cancel never reaches a futures order, nor the
+   * other way round. Waits briefly for the broker; `settled` is false when it has not applied it
+   * yet, and the `practice` channel brings the outcome.
    */
   async cancel(
     user: AuthenticatedUser,
     id: string,
     meta: RequestMeta,
+    kind: PracticeAccountKind = 'spot',
   ): Promise<{ order: PracticeOrder; settled: boolean }> {
-    const row = await this.repo.order(user.id, id);
+    const row = await this.repo.order(user.id, id, kind);
     if (!row) throw new ProblemError('NOT_FOUND', 'No such practice order.');
     if (!isLive(row.status))
       throw new ProblemError(
         'CONFLICT',
         `This order is already ${row.status}; there is nothing left to cancel.`,
       );
-    await this.audit.record(event(user, meta, 'practice_order.cancel_requested', id, { status: row.status }));
+    await this.audit.record(
+      orderEvent(user, meta, 'practice_order.cancel_requested', id, { status: row.status }),
+    );
     await this.command('cancel', { orderId: id, user: user.id });
     const settled = await this.waitFor(async () => {
-      const r = await this.repo.order(user.id, id);
+      const r = await this.repo.order(user.id, id, kind);
       return r && !isLive(r.status) ? r : null;
     });
-    const latest = settled ?? (await this.repo.order(user.id, id))!;
+    const latest = settled ?? (await this.repo.order(user.id, id, kind))!;
     return { order: orderFromRow(latest, latest.venue_id), settled: settled !== null };
   }
 
@@ -264,12 +251,27 @@ export class PracticeService {
   ): Promise<{ account: PracticeAccount; settled: boolean }> {
     const before = (await this.repo.accountRows(user.id)).find((a) => a.venue_id === venue);
     if (!before) throw new ProblemError('NOT_FOUND', 'No practice account for this venue.');
+    const settled = await this.requestReset(user, before, meta);
+    return { account: await this.repo.account(user.id, venue), settled };
+  }
+
+  /**
+   * Audits a reset and hands it to the broker, then waits briefly for the account's next period:
+   * false while the broker has not started it. On a futures account (ADR 029) the broker also
+   * closes the open positions at no cost.
+   */
+  async requestReset(
+    user: AuthenticatedUser,
+    before: TradingAccountRow,
+    meta: RequestMeta,
+  ): Promise<boolean> {
     await this.db.transaction().execute(async (trx) => {
       await this.audit.record(
         {
-          ...event(user, meta, 'practice_account.reset_requested', before.id, {
-            venue,
+          ...orderEvent(user, meta, 'practice_account.reset_requested', before.id, {
+            venue: before.venue_id,
             resetEpoch: before.reset_epoch,
+            ...(before.kind === 'futures' ? { kind: 'futures' } : {}),
           }),
           targetType: 'practice_account',
         },
@@ -285,7 +287,7 @@ export class PracticeService {
         .executeTakeFirst();
       return r && r.reset_epoch > before.reset_epoch ? r : null;
     });
-    return { account: await this.repo.account(user.id, venue), settled: settled !== null };
+    return settled !== null;
   }
 
   /**
@@ -299,7 +301,7 @@ export class PracticeService {
     instrument: InstrumentRow,
     body: PlacePracticeOrderRequest,
     settings: PracticeSettings,
-  ): Promise<{ reason: RefusalReason; detail: string } | null> {
+  ): Promise<Refusal | null> {
     const refuse = (reason: RefusalReason, detail: string = REFUSAL_TEXT[reason]) => ({ reason, detail });
     if (instrument.role !== 'monitored') return refuse('not_practice_pair');
     const health = await this.health(instrument);
@@ -313,29 +315,16 @@ export class PracticeService {
     if (reference === null) return refuse('no_market');
     bracket(body, reference);
 
-    const rules: InstrumentRules = {
-      instrumentId: instrument.id,
-      venue: instrument.venue_id,
-      base: instrument.base_asset,
-      quote: instrument.quote_asset,
-      priceTick: instrument.price_tick,
-      qtyStep: instrument.qty_step,
-      minNotional: instrument.min_notional,
-    };
-    const ruleBreak = checkOrderRules(rules, {
-      quantity: body.quantity,
-      prices: [body.limitPrice ?? null, body.stop ?? null, body.target ?? null],
-      referencePrice: reference,
-    });
-    if (ruleBreak === 'price_step')
-      return refuse(ruleBreak, `Prices on this pair go in steps of ${dec(rules.priceTick).toString()}.`);
-    if (ruleBreak === 'quantity_step')
-      return refuse(ruleBreak, `Quantities on this pair go in steps of ${dec(rules.qtyStep).toString()}.`);
-    if (ruleBreak === 'min_value')
-      return refuse(
-        ruleBreak,
-        `The smallest order on this pair is worth ${dec(rules.minNotional).toString()} ${rules.quote}.`,
-      );
+    const rules = rulesOf(instrument);
+    const ruleBreak = ruleRefusal(
+      checkOrderRules(rules, {
+        quantity: body.quantity,
+        prices: [body.limitPrice ?? null, body.stop ?? null, body.target ?? null],
+        referencePrice: reference,
+      }),
+      rules,
+    );
+    if (ruleBreak) return ruleBreak;
 
     const fees = settings.fees[instrument.venue_id];
     const available = (await availableBalances(this.db, [account.id])).get(account.id) ?? {};
@@ -356,8 +345,42 @@ export class PracticeService {
     return null;
   }
 
+  // ----- shared with the futures orders (ADR 029) -----
+
+  /** API contracts §8: at most 5 practice orders a second per user, spot and futures together. */
+  async throttle(userId: string): Promise<void> {
+    const decision = await this.limiter.take(`practice-orders:${userId}`, ORDER_LIMIT, this.clock());
+    if (!decision.allowed)
+      throw new ProblemError('RATE_LIMITED', 'At most 5 practice orders per second.', {
+        headers: { 'retry-after': String(decision.retryAfterSeconds) },
+      });
+  }
+
+  async instrument(id: string): Promise<InstrumentRow> {
+    const instrument = await this.db
+      .selectFrom('market.instruments')
+      .select(INSTRUMENT_COLUMNS)
+      .where('id', '=', id)
+      .executeTakeFirst();
+    if (!instrument) throw new ProblemError('NOT_FOUND', 'Unknown instrument.');
+    return instrument;
+  }
+
+  /** "Practise this setup" must name a setup on the order's own pair. */
+  async checkSetup(setupId: string, instrumentId: string): Promise<void> {
+    const setup = await this.db
+      .selectFrom('analysis.setups')
+      .select('instrument_id')
+      .where('id', '=', setupId)
+      .executeTakeFirst();
+    if (setup?.instrument_id !== instrumentId)
+      throw new ProblemError('VALIDATION_FAILED', 'That setup is not on this pair.', {
+        errors: [{ path: 'setupId', message: 'Unknown setup for this pair.' }],
+      });
+  }
+
   /** The pair's market data as the broker sees it (TRD-07). */
-  private async health(instrument: InstrumentRow): Promise<Health> {
+  async health(instrument: InstrumentRow): Promise<Health> {
     const [raw, gaps] = await Promise.all([
       this.redis.get(`feed:status:${instrument.venue_id}`),
       this.db
@@ -390,7 +413,7 @@ export class PracticeService {
     });
   }
 
-  private async book(instrumentId: string): Promise<Book | null> {
+  async book(instrumentId: string): Promise<Book | null> {
     const raw = await this.redis.get(channels.book(instrumentId));
     if (!raw) return null;
     try {
@@ -402,7 +425,7 @@ export class PracticeService {
   }
 
   /** Whether the underlying market (gold, for PAXG) is closed now. */
-  private async underlyingClosed(calendarId: string | null, now: number): Promise<boolean> {
+  async underlyingClosed(calendarId: string | null, now: number): Promise<boolean> {
     if (!calendarId) return false;
     const row = await this.db
       .selectFrom('market.underlying_market_closures')
@@ -414,7 +437,7 @@ export class PracticeService {
     return row !== undefined;
   }
 
-  private async command(type: PracticeCommandType, fields: Record<string, string>): Promise<void> {
+  async command(type: PracticeCommandType, fields: Record<string, string>): Promise<void> {
     const args = Object.entries(fields).flat();
     await this.redis.xadd(
       PRACTICE_COMMANDS_STREAM,
@@ -428,7 +451,8 @@ export class PracticeService {
     );
   }
 
-  private async waitFor<T>(check: () => Promise<T | null>): Promise<T | null> {
+  /** Polls `check` until it finds something, or for at most the settle wait (then null). */
+  async waitFor<T>(check: () => Promise<T | null>): Promise<T | null> {
     const end = Date.now() + SETTLE_WAIT_MS;
     for (;;) {
       const got = await check();
@@ -438,7 +462,8 @@ export class PracticeService {
   }
 }
 
-function event(
+/** An audit entry about one of the user's practice orders (an account's names its own target type). */
+export function orderEvent(
   user: AuthenticatedUser,
   meta: RequestMeta,
   action: string,
@@ -457,8 +482,41 @@ function event(
   };
 }
 
-function refused(reason: RefusalReason, detail: string): ProblemError {
+export function refused(reason: RefusalReason, detail: string): ProblemError {
   return new ProblemError('ORDER_REFUSED', detail, { reason });
+}
+
+/** The venue's order rules for the pair, as the engine reads them. */
+export function rulesOf(instrument: InstrumentRow): InstrumentRules {
+  return {
+    instrumentId: instrument.id,
+    venue: instrument.venue_id,
+    base: instrument.base_asset,
+    quote: instrument.quote_asset,
+    priceTick: instrument.price_tick,
+    qtyStep: instrument.qty_step,
+    minNotional: instrument.min_notional,
+  };
+}
+
+/** A broken order rule as the user reads it: the pair's step or minimum it missed. */
+export function ruleRefusal(ruleBreak: RefusalReason | null, rules: InstrumentRules): Refusal | null {
+  if (ruleBreak === 'price_step')
+    return {
+      reason: ruleBreak,
+      detail: `Prices on this pair go in steps of ${dec(rules.priceTick).toString()}.`,
+    };
+  if (ruleBreak === 'quantity_step')
+    return {
+      reason: ruleBreak,
+      detail: `Quantities on this pair go in steps of ${dec(rules.qtyStep).toString()}.`,
+    };
+  if (ruleBreak === 'min_value')
+    return {
+      reason: ruleBreak,
+      detail: `The smallest order on this pair is worth ${dec(rules.minNotional).toString()} ${rules.quote}.`,
+    };
+  return ruleBreak ? { reason: ruleBreak, detail: REFUSAL_TEXT[ruleBreak] } : null;
 }
 
 /**
@@ -475,6 +533,11 @@ function sameOrder(row: OrderRowWithVenue, body: PlacePracticeOrderRequest): Pra
       ? body.limitPrice === undefined
       : body.limitPrice !== undefined && dec(row.limit_price).eq(body.limitPrice));
   if (!same) throw new ProblemError('CONFLICT', 'This clientOrderId was used for a different order.');
+  return original(row);
+}
+
+/** The order a retried submission made the first time; a refused one is refused again, with its reason. */
+export function original(row: OrderRowWithVenue): PracticeOrder {
   if (row.status === 'refused') {
     const reason = row.refusal_reason as RefusalReason;
     throw refused(reason, REFUSAL_TEXT[reason]);
@@ -499,6 +562,6 @@ function bracket(body: PlacePracticeOrderRequest, reference: string): void {
     });
 }
 
-function isUniqueViolation(err: unknown): boolean {
+export function isUniqueViolation(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === '23505';
 }

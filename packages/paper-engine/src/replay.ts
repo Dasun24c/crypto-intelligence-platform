@@ -1,6 +1,7 @@
 import {
   type AutoContext,
   autoDigestLines,
+  type AutoMarket,
   type AutoResult,
   type AutoSetup,
   type AutoSnapshot,
@@ -10,12 +11,15 @@ import {
 } from './auto.js';
 import { fillDigestLine } from './digest.js';
 import { PaperEngine } from './engine.js';
+import { DEFAULT_FUTURES_CONFIG } from './futures.js';
 import type {
   Book,
   EngineAccount,
   EngineOptions,
   EngineOrder,
+  EnginePosition,
   FeeRates,
+  FuturesConfig,
   Health,
   InstrumentRules,
   NewOrder,
@@ -32,6 +36,8 @@ export interface EngineConfig {
   rules: InstrumentRules[];
   /** By venue. */
   fees: Record<string, FeeRates>;
+  /** The futures fees and maintenance margin rate (Phase 18, ADR 029); absent before. */
+  futures?: FuturesConfig;
 }
 
 /**
@@ -43,7 +49,14 @@ export interface EngineConfig {
  * for the automatic trades' daily figures; trades use their own time.
  */
 export type JournalInput = (
-  | { kind: 'load'; accounts: EngineAccount[]; orders: EngineOrder[]; auto?: AutoSnapshot }
+  | {
+      kind: 'load';
+      accounts: EngineAccount[];
+      orders: EngineOrder[];
+      auto?: AutoSnapshot;
+      /** The open futures positions (Phase 18). */
+      positions?: EnginePosition[];
+    }
   | {
       kind: 'place';
       order: NewOrder;
@@ -61,6 +74,8 @@ export type JournalInput = (
   | { kind: 'trade'; trade: Trade; ctx: { health: Health; book: Book | null } }
   | { kind: 'setup'; setup: AutoSetup; ctx: AutoContext; accounts?: EngineAccount[] }
   | { kind: 'strategy'; strategy: AutoStrategy; stop: boolean; at: number; accounts?: EngineAccount[] }
+  /** Automatic futures trading's "Close all" (Phase 18), with each pair's market as the broker read it. */
+  | { kind: 'close_all'; strategyId: string; markets: Record<string, AutoMarket>; at: number }
 ) & { config?: EngineConfig };
 
 export interface JournalEntry {
@@ -87,7 +102,7 @@ export function applyInput(
   });
   switch (input.kind) {
     case 'load':
-      engine.load(input.accounts, input.orders);
+      engine.load(input.accounts, input.orders, input.positions ?? []);
       trader?.load(input.auto ?? EMPTY_AUTO_SNAPSHOT);
       return { orders: [], fills: [], ledger: [], auto: null };
     case 'place':
@@ -97,7 +112,7 @@ export function applyInput(
       return observed(engine.cancel(input.orderId), input.at ?? 0);
     case 'reset':
       if (input.accounts?.length) engine.load(input.accounts);
-      return observed(engine.reset(input.accountId, input.starting), input.at ?? 0);
+      return observed(engine.reset(input.accountId, input.starting, input.at ?? 0), input.at ?? 0);
     case 'trade':
       return observed(engine.trade(input.trade, input.ctx), input.trade.ts);
     case 'setup': {
@@ -110,6 +125,11 @@ export function applyInput(
       if (input.accounts?.length) engine.load(input.accounts);
       if (!trader) return { orders: [], fills: [], ledger: [], auto: null };
       const auto = trader.setStrategy(input.strategy, input.stop, input.at);
+      return { ...auto.outputs, auto };
+    }
+    case 'close_all': {
+      if (!trader) return { orders: [], fills: [], ledger: [], auto: null };
+      const auto = trader.closeAll(input.strategyId, input.markets, input.at);
       return { ...auto.outputs, auto };
     }
   }
@@ -126,11 +146,17 @@ export function replayJournal(
   entries: readonly JournalEntry[],
   opts: EngineOptions & { nameId?: (name: string) => string },
 ): { checked: number; mismatchAt: number | null; lines: string[] } {
-  let config: { rules: Map<string, InstrumentRules>; fees: Map<string, FeeRates> } | null = null;
+  let config: {
+    rules: Map<string, InstrumentRules>;
+    fees: Map<string, FeeRates>;
+    futures: FuturesConfig | null;
+  } | null = null;
   const engine = new PaperEngine({
     ...opts,
     rules: (id) => (config ? config.rules.get(id) : opts.rules(id)),
     fees: (venue) => (config ? (config.fees.get(venue) ?? { maker: '0', taker: '0' }) : opts.fees(venue)),
+    futures: () => config?.futures ?? opts.futures?.() ?? DEFAULT_FUTURES_CONFIG,
+    ...(opts.nameId ? { nameId: opts.nameId } : {}),
   });
   const trader = new AutoTrader(engine, { nameId: opts.nameId ?? ((name) => name) });
   const lines: string[] = [];
@@ -140,6 +166,7 @@ export function replayJournal(
       config = {
         rules: new Map(c.rules.map((r) => [r.instrumentId, r])),
         fees: new Map(Object.entries(c.fees)),
+        futures: c.futures ?? null,
       };
     const out = applyInput(engine, entry.input, trader);
     const got = out.fills.map(fillDigestLine);

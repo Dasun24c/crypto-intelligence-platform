@@ -308,6 +308,47 @@ All need `practice.own` (every role) and reach only the caller's own key, orders
 - The `practice` channel carries futures orders, fills and positions. The practice alert kinds for fills, stops and targets cover futures too, and a liquidation raises an alert of its own.
 - `/admin/settings/practice` gains the futures fees and the maintenance margin rate.
 
+> **As implemented in Phase 18** ([ADR 029](../adr/029-simulated-futures.md)). All routes need `practice.own` and reach only the caller's own data.
+>
+> **The account**
+>
+> - **`GET /practice/futures/account?venue=binance|replay`** (default `binance`) → `FuturesAccountView`. It opens the futures account on first use, with `{USDT: startingBalance}` and its `start` entry. Any other venue answers `400`.
+> - **`POST /practice/futures/account/reset`** (`{ venue }`) appends `reset`. It answers `200` with the account once the broker has applied it (it waits up to 2 s), else `202`.
+> - **`GET /practice/futures/positions?status=open|done|all&cursor&limit`** (default `open`) → `Page<FuturesPosition>`, newest first. Open positions are valued at the ticker's last price, as spot positions are.
+>
+> **Orders**
+>
+> - **`POST /practice/futures/orders`**: the account is the user's futures account on the pair's venue.
+>   - It checks in the futures book's order: the pair, the data health, the open-order limit, side and leverage, a market, the order rules, and the balance. For a limit order, what trades at once pays its margin and the taker fee, and the rest holds its margin and the higher fee at the limit. So the api gives the same reason the broker would.
+>   - `201`, or `200` for a retried `clientOrderId`; `409` when that key was used for another order.
+>   - `400` for the schema, a stop or target on the wrong side of the price (long: stop < price < target; short: target < price < stop), or a bad setup.
+>   - `404` for an unknown pair; `429` over the rate limit, which is the same 5-a-second bucket as spot.
+>   - `422 ORDER_REFUSED` with the reason, and the refused row is kept. A pair on a venue with no futures account (Coinbase) answers `422 not_practice_pair` without a row.
+> - **`POST /practice/futures/positions/{id}/close`** stores a reduce-only order (no leverage, no stop or target) for `quantity`, or all of the position.
+>   - `201`, or `200` for a retry.
+>   - `400` when the quantity is more than the position holds; `404` for someone else's or an unknown position; `409` once it is closed or liquidated; `422` refused, with the row kept.
+> - **`GET /practice/futures/orders`** and **`/fills`** take spot's queries and cover futures accounts only.
+> - **`POST /practice/futures/orders/{id}/cancel`** answers as the spot cancel.
+>
+> **Automatic futures trading**
+>
+> - **`GET`** and **`PUT /practice/automatic/futures`** return a `PracticeStrategy` with `kind: 'futures'`.
+>   - Before the first save, it shows `DEFAULT_FUTURES_AUTO_RULES`, off.
+>   - Missing `directions` or `leverage` are filled from the defaults. The venue must be in `FUTURES_VENUES`, and the pairs practice pairs quoted in USDT.
+>   - The test-network copy is never available.
+> - **`POST .../on`** and **`.../off`** work as the spot routes; switching on opens the futures account.
+> - **`POST .../stop`** answers `200` once the unfilled automatic entries are cancelled, else `202`.
+> - **`POST .../close-all`** appends `close_auto`. It answers `200` once the broker's `practice_auto.closed_all` row appears or nothing automatic is left open, else `202` after 2 s.
+> - **`GET .../decisions`** lists the futures decisions, each with `kind` and `direction`.
+> - Every change appends `strategy` with `kind=futures`. Spot rules that name `directions` or `leverage` now answer `400`.
+>
+> **Audit, the channel and the admin settings**
+>
+> - **Audit:** the spot actions, with `kind`, `side` (long or short), `leverage`, `reduceOnly` and, on closes, `positionId` in their details. New actions: `practice_auto.close_all_requested` (api), and from the broker `practice_auto.closed_all` and `practice_position.liquidated`.
+> - **The `practice` channel** carries `practice.position`. Its reconnect snapshot stays spot-only, so the futures screens fetch their own data again after a resync.
+> - **`GET /admin/settings/practice`** fills in `futures`. A `PUT` without `futures` keeps the futures settings already saved.
+> - **Spot responses** gain the defaulted fields: `kind: 'spot'` on accounts; `reduceOnly` and `leverage` on orders; `kind` and `direction: null` on decisions.
+
 ### System and administration
 
 | Method | Path | Role | Returns |

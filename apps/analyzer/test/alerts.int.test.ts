@@ -429,6 +429,8 @@ describe('alert evaluation in the analyzer (ADR 020)', () => {
       source: 'manual',
       setupId: null,
       underlyingClosed: false,
+      reduceOnly: false,
+      leverage: null,
       createdAt: clock,
       updatedAt: clock,
       ...over,

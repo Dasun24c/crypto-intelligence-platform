@@ -31,6 +31,7 @@ import { OVERLAY_KINDS } from '../charts/overlay-items.js';
 import { PaxgDisclaimer } from '../components/paxg-disclaimer.js';
 import { useSetupDetail } from '../live/smc-hooks.js';
 import { formatInstant } from '../lib/format.js';
+import { futuresPairs } from '../lib/futures.js';
 import { floorToStep } from '../lib/practice.js';
 import {
   CHECKLIST_LABELS,
@@ -177,10 +178,16 @@ function CalculatorCard({ setup, instrument }: { setup: SetupDetail; instrument:
   );
 }
 
+const PRACTISE_LINK =
+  'inline-flex h-8 items-center rounded-md border border-practice/60 px-3 text-sm font-medium text-practice hover:bg-practice/10';
+
 /**
- * "Practise this setup" (criterion 14.6): opens a practice order ticket filled in with the setup's
- * levels (on the pair's price steps) and the calculator's quantity. It places nothing: the user checks
- * the ticket and confirms it there. Practice trading is spot only, so only bullish setups qualify.
+ * "Practise this setup" (criterion 14.6, and 18.1 since Phase 18): opens a practice order ticket filled
+ * in with the setup's levels (on the pair's price steps) and the calculator's quantity, the entry as a
+ * limit. On a bullish setup the user chooses a spot buy, as before, or a long on the simulated futures
+ * account; a bearish setup opens a futures short, with the stop at the invalidation and the target at
+ * target 1. It places nothing: the user checks the ticket and confirms it there. Simulated futures trade
+ * Binance's pairs quoted in USDT only.
  */
 function PractiseThisSetup({
   setup,
@@ -192,34 +199,52 @@ function PractiseThisSetup({
   quantity: string | null;
 }) {
   const { entry, invalidation, target1 } = setup.levels;
-  if (setup.direction !== 'bullish')
+  const bearish = setup.direction === 'bearish';
+  const futures = instrument !== null && futuresPairs([instrument]).length === 1;
+  if (bearish && !futures)
     return (
       <p className="text-xs text-fg-muted">
-        Practice trading buys and sells spot only, so a bearish setup cannot be practised by selling short.
+        A bearish setup is practised as a short on the simulated futures account, which trades Binance&apos;s
+        pairs quoted in USDT only, so this one cannot be practised.
       </p>
     );
   if (!instrument || entry === null || invalidation === null || quantity === null || dec(quantity).lte(0))
     return null;
   const tick = instrument.priceTick;
+  const ticket = {
+    instrument: setup.instrumentId,
+    setup: setup.id,
+    quantity,
+    limit: floorToStep(entry, tick),
+    stop: floorToStep(invalidation, tick),
+    ...(target1 !== null ? { target: floorToStep(target1, tick) } : {}),
+  };
   return (
     <div className="space-y-1 border-t border-border pt-3">
-      <Link
-        to="/practice"
-        search={{
-          instrument: setup.instrumentId,
-          setup: setup.id,
-          quantity,
-          limit: floorToStep(entry, tick),
-          stop: floorToStep(invalidation, tick),
-          ...(target1 !== null ? { target: floorToStep(target1, tick) } : {}),
-        }}
-        className="inline-flex h-8 items-center rounded-md border border-practice/60 px-3 text-sm font-medium text-practice hover:bg-practice/10"
-      >
-        Practise this setup
-      </Link>
+      <div className="flex flex-wrap gap-2">
+        {bearish ? (
+          <Link to="/practice/futures" search={{ ...ticket, side: 'short' }} className={PRACTISE_LINK}>
+            Practise this setup
+          </Link>
+        ) : (
+          <>
+            <Link to="/practice" search={ticket} className={PRACTISE_LINK}>
+              Practise this setup
+            </Link>
+            {futures ? (
+              <Link to="/practice/futures" search={{ ...ticket, side: 'long' }} className={PRACTISE_LINK}>
+                Practise as a futures long
+              </Link>
+            ) : null}
+          </>
+        )}
+      </div>
       <p className="text-xs text-fg-muted">
-        Opens a practice order ticket with these levels and this quantity. Nothing is placed until you confirm
-        it there. Practice trading is simulated: no real money.
+        {bearish
+          ? 'Opens a short on the simulated futures account with these levels and this quantity, at 1× unless you choose more. Nothing is placed until you confirm it there. Futures (simulated): leverage multiplies gains and losses; no real money.'
+          : futures
+            ? 'Opens a practice buy with these levels and this quantity, or a long on the simulated futures account. Nothing is placed until you confirm it there. Practice trading is simulated: no real money.'
+            : 'Opens a practice order ticket with these levels and this quantity. Nothing is placed until you confirm it there. Practice trading is simulated: no real money.'}
       </p>
     </div>
   );

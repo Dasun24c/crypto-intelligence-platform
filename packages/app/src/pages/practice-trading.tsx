@@ -78,11 +78,14 @@ import { useCurrentUser, useDisplayTimeZone, useSession } from '../session.js';
 const FLAG_LABEL: Record<PracticeFill['flags'][number], string> = {
   thin_book: 'Thin book',
   underlying_closed: 'Gold market closed',
+  liquidation: 'Liquidation',
 };
 const FLAG_HINT: Record<PracticeFill['flags'][number], string> = {
   thin_book:
     'The order took a large share of the order book near the best price; a real fill would be less certain.',
   underlying_closed: 'The gold market was closed: PAXG traded without its reference price.',
+  // Futures only (Phase 18): spot fills never carry it.
+  liquidation: 'The futures position was closed at market because a trade reached its liquidation price.',
 };
 
 const amount = (v: string | null, decimals = 0) => (v === null ? '—' : formatDecimal(v, decimals));

@@ -320,7 +320,13 @@ export class AlertEvaluator {
       case 'practice_exit': {
         if (source.kind !== 'practice') return null;
         const leg =
-          source.event === 'stop_filled' ? 'stop' : source.event === 'target_filled' ? 'target' : null;
+          source.event === 'stop_filled'
+            ? 'stop'
+            : source.event === 'target_filled'
+              ? 'target'
+              : source.event === 'liquidated'
+                ? 'liquidation'
+                : null;
         if (!leg || !c.on.includes(leg)) return null;
         return practiceFound(source, leg);
       }
@@ -365,10 +371,13 @@ export class AlertEvaluator {
   }
 }
 
-/** Once per order and outcome: the order's end, its stop's or target's first sale, or its automatic placing. */
+/**
+ * Once per order and outcome: the order's end, its stop's or target's first sale, its automatic
+ * placing, or (futures) its position's liquidation.
+ */
 function practiceFound(
   source: Extract<AlertSource, { kind: 'practice' }>,
-  what: 'done' | 'stop' | 'target' | 'auto',
+  what: 'done' | 'stop' | 'target' | 'auto' | 'liquidation',
 ): Found {
   return {
     dedupeKey: `practice:${source.orderId}:${what}`,

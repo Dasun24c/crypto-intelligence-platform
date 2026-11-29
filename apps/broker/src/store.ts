@@ -2,6 +2,7 @@ import { type Kysely, sql } from 'kysely';
 import {
   AutoRulesSchema,
   DEFAULT_AUTO_RULES,
+  DEFAULT_FUTURES_AUTO_RULES,
   DEFAULT_PRACTICE_SETTINGS,
   type Pattern,
   type PracticeSettings,
@@ -20,6 +21,7 @@ import {
   DECIDED_TTL_MS,
   type EngineAccount,
   type EngineOrder,
+  type EnginePosition,
   fillDigestLine,
   type InstrumentRules,
   type JournalInput,
@@ -48,6 +50,8 @@ export interface InstrumentInfo extends InstrumentRules {
 export interface AccountInfo {
   userId: string;
   venue: string;
+  /** `futures`: a simulated futures account (ADR 029). */
+  kind: 'spot' | 'futures';
 }
 
 export interface BrokerState {
@@ -112,18 +116,61 @@ export function engineOrder(r: TradingOrderRow): EngineOrder {
     refusalReason: r.refusal_reason as EngineOrder['refusalReason'],
     underlyingClosed: r.underlying_closed,
     fillCount: r.fill_count,
+    // Futures orders only (ADR 029): spot orders keep Phase 14's shape.
+    ...(r.reduce_only ? { reduceOnly: true } : {}),
+    ...(r.leverage !== null && r.leverage !== undefined ? { leverage: r.leverage } : {}),
+    ...(r.source === 'liquidation' ? { liquidation: true } : {}),
+  };
+}
+
+/** A stored futures position as the engine holds it. */
+export function enginePosition(r: {
+  id: string;
+  account_id: string;
+  instrument_id: string;
+  reset_epoch: number;
+  side: 'long' | 'short';
+  quantity: string;
+  entry_price: string;
+  leverage: number;
+  margin: string;
+  liquidation_price: string;
+  status: 'open' | 'closed' | 'liquidated';
+  realised: string;
+  fees: string;
+  opened_at: Date;
+  closed_at: Date | null;
+}): EnginePosition {
+  return {
+    id: r.id,
+    accountId: r.account_id,
+    instrumentId: r.instrument_id,
+    epoch: r.reset_epoch,
+    side: r.side,
+    quantity: num(r.quantity),
+    entryPrice: num(r.entry_price),
+    leverage: r.leverage,
+    margin: num(r.margin),
+    liquidationPrice: num(r.liquidation_price),
+    status: r.status,
+    realised: num(r.realised),
+    fees: num(r.fees),
+    openedAt: r.opened_at.getTime(),
+    closedAt: r.closed_at?.getTime() ?? null,
   };
 }
 
 /** A strategy row as the auto-trader reads it. Rules that no longer validate switch it off. */
 export function autoStrategy(r: TradingStrategyRow, accountId: string | null): AutoStrategy {
   const parsed = AutoRulesSchema.safeParse(r.rules);
+  const futures = r.kind === 'futures';
   return {
     id: r.id,
     userId: r.user_id,
+    ...(futures ? { kind: 'futures' as const } : {}),
     accountId,
     enabled: parsed.success && r.enabled,
-    rules: parsed.success ? parsed.data : { ...DEFAULT_AUTO_RULES },
+    rules: parsed.success ? parsed.data : { ...(futures ? DEFAULT_FUTURES_AUTO_RULES : DEFAULT_AUTO_RULES) },
     version: r.version,
     pausedUntil: r.paused_until?.getTime() ?? null,
   };
@@ -213,7 +260,7 @@ export class BrokerStore {
   ): Promise<{ engine: EngineAccount[]; info: Map<string, AccountInfo> }> {
     let q = this.db
       .selectFrom('trading.accounts')
-      .select(['id', 'user_id', 'venue_id', 'reset_epoch', 'starting_balances']);
+      .select(['id', 'user_id', 'venue_id', 'kind', 'reset_epoch', 'starting_balances']);
     if (ids) {
       if (!ids.length) return { engine: [], info: new Map() };
       q = q.where('id', 'in', ids);
@@ -226,13 +273,26 @@ export class BrokerStore {
     return {
       engine: rows.map((r) => ({
         id: r.id,
+        // Spot accounts keep Phase 14's shape in the journal; futures ones say so (ADR 029).
+        ...(r.kind === 'futures' ? { kind: 'futures' as const } : {}),
         venue: r.venue_id,
         epoch: r.reset_epoch,
         available: balances.get(r.id) ?? {},
         starting: { ...r.starting_balances },
       })),
-      info: new Map(rows.map((r) => [r.id, { userId: r.user_id, venue: r.venue_id }])),
+      info: new Map(rows.map((r) => [r.id, { userId: r.user_id, venue: r.venue_id, kind: r.kind }])),
     };
+  }
+
+  /** The open futures positions (ADR 029). */
+  async openPositions(): Promise<EnginePosition[]> {
+    const rows = await this.db
+      .selectFrom('trading.positions')
+      .selectAll()
+      .where('status', '=', 'open')
+      .orderBy('id')
+      .execute();
+    return rows.map(enginePosition);
   }
 
   /** Orders the engine holds: taken up and not finished. */
@@ -271,6 +331,9 @@ export class BrokerStore {
       stop: stop ? { id: stop.id, price: stop.stop_price! } : null,
       target: target ? { id: target.id, price: target.limit_price! } : null,
       ocoGroup: legs[0]?.oco_group ?? null,
+      // A futures order (ADR 029): a close, or an opening order's leverage.
+      ...(row.reduce_only ? { reduceOnly: true } : {}),
+      ...(row.leverage !== null ? { leverage: row.leverage } : {}),
     };
   }
 
@@ -295,19 +358,25 @@ export class BrokerStore {
   async testnetSwitches(): Promise<Map<string, boolean>> {
     // Only Binance rules copy: the test network has only Binance's pairs, so a switch left on after
     // the rules moved to another account copies nothing.
+    // Futures strategies never copy: the test network is spot only (ADR 029).
     const rows = await this.db
       .selectFrom('trading.strategies')
       .select(['id', 'testnet_enabled', sql<string | null>`rules->>'venue'`.as('venue')])
+      .where('kind', '=', 'spot')
       .execute();
     return new Map(rows.map((r) => [r.id, r.testnet_enabled && r.venue === 'binance']));
   }
 
-  /** A user's strategy, with their account on its venue: a `strategy` command reads it again. */
-  async strategyFor(userId: string): Promise<AutoStrategy | null> {
+  /**
+   * A user's strategy of a kind, with their account of that kind on its venue: a `strategy` command
+   * reads it again.
+   */
+  async strategyFor(userId: string, kind: 'spot' | 'futures' = 'spot'): Promise<AutoStrategy | null> {
     const row = await this.db
       .selectFrom('trading.strategies')
       .selectAll()
       .where('user_id', '=', userId)
+      .where('kind', '=', kind)
       .executeTakeFirst();
     if (!row) return null;
     const venue = autoStrategy(row, null).rules.venue;
@@ -316,6 +385,7 @@ export class BrokerStore {
       .select('id')
       .where('user_id', '=', userId)
       .where('venue_id', '=', venue)
+      .where('kind', '=', kind)
       .executeTakeFirst();
     return autoStrategy(row, account?.id ?? null);
   }
@@ -326,11 +396,11 @@ export class BrokerStore {
    */
   async autoSnapshot(info: ReadonlyMap<string, AccountInfo>, now: number): Promise<AutoSnapshot> {
     const rows = await this.db.selectFrom('trading.strategies').selectAll().orderBy('id').execute();
-    const accountOf = (userId: string, venue: string) =>
-      [...info].find(([, a]) => a.userId === userId && a.venue === venue)?.[0] ?? null;
+    const accountOf = (userId: string, venue: string, kind: 'spot' | 'futures') =>
+      [...info].find(([, a]) => a.userId === userId && a.venue === venue && a.kind === kind)?.[0] ?? null;
     const strategies = rows.map((r) => {
       const s = autoStrategy(r, null);
-      return { ...s, accountId: accountOf(s.userId, s.rules.venue) };
+      return { ...s, accountId: accountOf(s.userId, s.rules.venue, s.kind ?? 'spot') };
     });
     const [trades, days, decided] = await Promise.all([
       this.autoTrades(info, strategies),
@@ -414,14 +484,24 @@ export class BrokerStore {
     const trades: AutoTrade[] = [];
     for (const key of keys) {
       const group = groups.get(key) ?? [];
-      const buy = group.find((o) => o.parent_id === null);
+      // The entry: the one order with no parent that opened the trade (not a "Close all" order).
+      const buy = group.find((o) => o.parent_id === null && !o.reduce_only);
       const stop = group.find((o) => o.type === 'stop');
       const target = group.find((o) => o.type === 'target');
-      const userId = buy ? info.get(buy.account_id)?.userId : undefined;
-      const strategy = strategies.find((s) => s.userId === userId);
+      const close = group.find((o) => o.parent_id === null && o.reduce_only);
+      const account = buy ? info.get(buy.account_id) : undefined;
+      const strategy = strategies.find(
+        (s) => s.userId === account?.userId && (s.kind ?? 'spot') === account?.kind,
+      );
       const decision = buy ? placedOf.get(buy.id) : undefined;
       if (!buy || !stop || !target || !strategy || !decision) continue;
-      const legs = [stop, target];
+      // Fills by side: a long buys to open and sells to close; a futures short the other way round.
+      const all = [buy, stop, target, ...(close ? [close] : [])];
+      const sum = (side: 'buy' | 'sell', f: (o: TradingOrderRow) => string) =>
+        all
+          .filter((o) => o.side === side)
+          .reduce((a, o) => a.plus(f(o)), dec(0))
+          .toString();
       trades.push({
         strategyId: strategy.id,
         setupId: buy.setup_id!,
@@ -432,12 +512,16 @@ export class BrokerStore {
         buyId: buy.id,
         stopId: stop.id,
         targetId: target.id,
-        bought: num(buy.filled_quantity),
-        cost: num(buy.filled_value),
-        buyFees: num(feeOf.get(buy.id)),
-        sold: legs.reduce((a, o) => a.plus(o.filled_quantity), dec(0)).toString(),
-        proceeds: legs.reduce((a, o) => a.plus(o.filled_value), dec(0)).toString(),
-        sellFees: legs.reduce((a, o) => a.plus(feeOf.get(o.id) ?? '0'), dec(0)).toString(),
+        ...(account?.kind === 'futures'
+          ? { direction: buy.side === 'buy' ? ('long' as const) : ('short' as const) }
+          : {}),
+        ...(close ? { closeId: close.id } : {}),
+        bought: num(sum('buy', (o) => o.filled_quantity)),
+        cost: num(sum('buy', (o) => o.filled_value)),
+        buyFees: num(sum('buy', (o) => feeOf.get(o.id) ?? '0')),
+        sold: num(sum('sell', (o) => o.filled_quantity)),
+        proceeds: num(sum('sell', (o) => o.filled_value)),
+        sellFees: num(sum('sell', (o) => feeOf.get(o.id) ?? '0')),
       });
     }
     return trades;
@@ -524,9 +608,40 @@ export class BrokerStore {
             setup_id: o.setupId,
             underlying_closed: o.underlyingClosed,
             reset_epoch: a.epochOf(o.accountId),
+            reduce_only: o.reduceOnly ?? false,
+            leverage: o.leverage ?? null,
             created_at: at,
             updated_at: at,
           })
+          .execute();
+      // The engine's own orders: the market order that closes a liquidated futures position (ADR 029).
+      for (const o of a.outputs.orders.filter((x) => x.liquidation))
+        await trx
+          .insertInto('trading.orders')
+          .values({
+            id: o.id,
+            account_id: o.accountId,
+            instrument_id: o.instrumentId,
+            client_order_id: `liquidation:${o.id}`,
+            side: o.side,
+            type: 'market',
+            quantity: o.quantity,
+            limit_price: null,
+            stop_price: null,
+            status: 'new',
+            refusal_reason: null,
+            parent_id: null,
+            oco_group: null,
+            source: 'liquidation',
+            setup_id: null,
+            underlying_closed: false,
+            reset_epoch: a.epochOf(o.accountId),
+            reduce_only: true,
+            leverage: null,
+            created_at: at,
+            updated_at: at,
+          })
+          .onConflict((oc) => oc.column('id').doNothing())
           .execute();
       for (const o of a.outputs.orders)
         await trx
@@ -582,6 +697,42 @@ export class BrokerStore {
             })),
           )
           .execute();
+      // Futures positions as they now are: a new one is inserted, a changed one updated (ADR 029).
+      for (const p of a.outputs.positions ?? [])
+        await trx
+          .insertInto('trading.positions')
+          .values({
+            id: p.id,
+            account_id: p.accountId,
+            instrument_id: p.instrumentId,
+            reset_epoch: p.epoch,
+            side: p.side,
+            quantity: p.quantity,
+            entry_price: p.entryPrice,
+            leverage: p.leverage,
+            margin: p.margin,
+            liquidation_price: p.liquidationPrice,
+            status: p.status,
+            realised: p.realised,
+            fees: p.fees,
+            opened_at: new Date(p.openedAt),
+            closed_at: p.closedAt === null ? null : new Date(p.closedAt),
+            updated_at: at,
+          })
+          .onConflict((oc) =>
+            oc.column('id').doUpdateSet({
+              quantity: p.quantity,
+              entry_price: p.entryPrice,
+              margin: p.margin,
+              liquidation_price: p.liquidationPrice,
+              status: p.status,
+              realised: p.realised,
+              fees: p.fees,
+              closed_at: p.closedAt === null ? null : new Date(p.closedAt),
+              updated_at: at,
+            }),
+          )
+          .execute();
       for (const r of a.resets)
         await trx
           .updateTable('trading.accounts')
@@ -607,6 +758,7 @@ export class BrokerStore {
               decided_at: new Date(d.decidedAt),
               testnet_state: a.auto?.testnet?.has(d.id) ? ('pending' as const) : null,
               testnet_live_price: a.auto?.testnet?.get(d.id) ?? null,
+              direction: d.direction ?? null,
             })),
           )
           .onConflict((oc) => oc.column('id').doNothing())

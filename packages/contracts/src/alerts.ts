@@ -100,8 +100,14 @@ export const AlertConditionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('feed_health'), events: nonEmpty(z.enum(FEED_HEALTH_EVENTS)) }),
   /** Practice trading (REQUIREMENTS §11): one of the owner's own practice orders filled. */
   z.strictObject({ kind: z.literal('practice_order_filled') }),
-  /** Practice trading: the owner's protective stop or target sold. */
-  z.strictObject({ kind: z.literal('practice_exit'), on: nonEmpty(z.enum(['stop', 'target'])) }),
+  /**
+   * Practice trading: the owner's protective stop or target sold, or (simulated futures, Phase 18) a
+   * position of theirs was liquidated.
+   */
+  z.strictObject({
+    kind: z.literal('practice_exit'),
+    on: nonEmpty(z.enum(['stop', 'target', 'liquidation'])),
+  }),
   /** Automatic practice trading (ADR 022): it placed an order for the owner. */
   z.strictObject({ kind: z.literal('practice_auto_order') }),
   /** Automatic practice trading: the owner's daily loss limit paused it until 00:00 UTC. */

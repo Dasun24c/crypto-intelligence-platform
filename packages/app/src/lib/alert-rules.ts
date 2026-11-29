@@ -86,7 +86,7 @@ export const KIND_LABELS: Record<AlertConditionKind, string> = {
   wall: 'Order-book wall',
   feed_health: 'Data feed health',
   practice_order_filled: 'Practice order filled (simulated)',
-  practice_exit: 'Practice stop or target reached (simulated)',
+  practice_exit: 'Practice stop, target or liquidation reached (simulated)',
   practice_auto_order: 'Automatic practice order placed (simulated)',
   practice_auto_paused: 'Automatic practice trading paused (simulated)',
   testnet_auto_order: 'Automatic test-network trades',
@@ -200,8 +200,13 @@ export function describeCondition(c: AlertCondition): string {
       return `Feed ${list(c.events)}`;
     case 'practice_order_filled':
       return 'One of your practice orders filled (simulated)';
-    case 'practice_exit':
-      return `Your practice ${c.on.join(' or ')} sold (simulated)`;
+    case 'practice_exit': {
+      // A rule without a liquidation reads as it did before Phase 18.
+      const legs = c.on.filter((leg) => leg !== 'liquidation');
+      if (legs.length === c.on.length) return `Your practice ${c.on.join(' or ')} sold (simulated)`;
+      const sold = legs.length ? `Your practice ${legs.join(' or ')} sold, or a` : 'A';
+      return `${sold} futures position of yours liquidated (simulated)`;
+    }
     case 'practice_auto_order':
       return 'Your automatic practice trading placed an order (simulated)';
     case 'practice_auto_paused':

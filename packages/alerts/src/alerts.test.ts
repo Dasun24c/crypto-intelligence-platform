@@ -712,6 +712,47 @@ describe('practice trading alerts (ADR 021)', () => {
     );
   });
 
+  it('say long, short, closed and liquidated for simulated futures (Phase 18)', () => {
+    const e = new AlertEvaluator();
+    const filled = rule({ kind: 'practice_order_filled' });
+    const exits = rule({ kind: 'practice_exit', on: ['stop', 'liquidation'] }, { id: 'rule-2' });
+    const stopsOnly = rule({ kind: 'practice_exit', on: ['stop'] }, { id: 'rule-3' });
+    const short = practice({ side: 'sell', futures: { position: 'short', reduceOnly: false, leverage: 3 } });
+    expect(e.evaluate([filled], short)[0]?.match).toMatchObject({
+      title: 'BTC · Binance BTC/USDT: futures short filled',
+      body: 'Sold 0.1 at 3× at 100.5 on average, opening or adding to your short. Simulated futures: no real money.',
+    });
+    const close = practice({
+      orderId: 'close-1',
+      side: 'buy',
+      futures: { position: 'short', reduceOnly: true, leverage: null },
+    });
+    expect(e.evaluate([filled], close)[0]?.match.title).toBe('BTC · Binance BTC/USDT: futures short closed');
+    const liquidated = practice({
+      event: 'liquidated',
+      orderId: 'position-1',
+      side: 'sell',
+      quantity: '0',
+      price: '80.40201005',
+      futures: { position: 'long', reduceOnly: true, leverage: 5 },
+    });
+    const hits = e.evaluate([filled, exits, stopsOnly], liquidated);
+    expect(hits.map((m) => [m.rule.id, m.match.dedupeKey])).toEqual([
+      ['rule-2', 'practice:position-1:liquidation'],
+    ]);
+    expect(hits[0]?.match.title).toBe('BTC · Binance BTC/USDT: futures long liquidated');
+    expect(hits[0]?.match.body).toContain('It lost its margin and no more.');
+    const auto = practice({
+      event: 'auto_placed',
+      orderId: 'auto-1',
+      side: 'sell',
+      futures: { position: 'short', reduceOnly: false, leverage: null },
+    });
+    expect(e.evaluate([rule({ kind: 'practice_auto_order' })], auto)[0]?.match.title).toBe(
+      'BTC · Binance BTC/USDT: automatic futures short placed',
+    );
+  });
+
   it('respect the rule scope by instrument', () => {
     const e = new AlertEvaluator();
     const onlyEth = rule({ kind: 'practice_order_filled' }, { scope: { instrumentIds: [ETH.id] } });

@@ -892,3 +892,14 @@ Approved 2026-11-22 ([proposal 004](../proposals/004-automatic-test-network-trad
 - `trading.auto_decisions` gains `direction` (`long` or `short`), and the skip reasons gain `direction` and `liquidation`.
 - The futures fees and the maintenance margin rate (0.5 % by default) join the `app.settings` key `practice`.
 - Grants and policies follow §10. The api writes only new or refused orders and starting balances. The broker writes positions, fills, the ledger and automatic decisions.
+
+> **As built in Phase 18** (migration 0019, [ADR 029](../adr/029-simulated-futures.md)):
+>
+> - The account key is `accounts_user_venue_kind_key` (`user_id`, `venue_id`, `kind`). Futures accounts are on `binance`, or on `replay` for the end-to-end tests.
+> - `trading.positions`: `id`, `account_id`, `instrument_id`, `reset_epoch`, `side`, `quantity`, `entry_price`, `leverage` (1–5), `margin`, `liquidation_price`, `status`, `realised` (before fees), `fees`, `opened_at`, `closed_at` (set exactly when not open), `updated_at`. `positions_one_open` is a partial unique index: one open position per account and pair. A position's id is derived from the order that opened it.
+> - `trading.orders`: `reduce_only` (default false) and `leverage` (1–5, null on spot orders and closes). `source` also allows `liquidation`, for the engine's market order that closes a liquidated position (`client_order_id` `liquidation:{id}`).
+> - `trading.ledger.reason` also allows `margin`, `realised` and `liquidation`; `trading.journal.kind` also allows `close_all`.
+> - `trading.strategies.kind` (`spot` or `futures`), with `strategies_user_kind_key` (`user_id`, `kind`) in place of the old one-per-user key. Futures rules add `directions` and `leverage` inside `rules`.
+> - `trading.auto_decisions.direction` (`long` or `short`, null for spot).
+> - Policies: `orders_api_insert` now allows only the sources `manual` and `setup`. `orders_broker_auto` checks the strategy of the account's kind. The new `orders_broker_liquidation` lets the broker insert reduce-only `liquidation` orders on futures accounts only. `svc_broker` inserts and updates positions; `svc_api` reads them.
+> - The futures settings are `app.settings` key `practice`, field `futures` (`fees`, `startingBalance`, `maintenanceMarginRate`), and defaults apply while it is absent.

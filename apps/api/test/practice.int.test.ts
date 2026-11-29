@@ -6,6 +6,7 @@ import {
   AUTO_TESTNET_UNAVAILABLE_TEXT,
   type AutoTestnetUnavailable,
   DEFAULT_AUTO_RULES,
+  DEFAULT_FUTURES_SETTINGS,
   DEFAULT_PRACTICE_SETTINGS,
   type Envelope,
   PRACTICE_EVENTS_STREAM,
@@ -38,6 +39,11 @@ let bob: TestUser;
 let aliceToken: string;
 let bobToken: string;
 let adminToken: string;
+/**
+ * The audit chain's last entry before this file ran: the simulated futures tests (Phase 18) share
+ * the database and record practice actions of their own.
+ */
+let auditFrom = '0';
 
 /** A call as a user; the test clock moves on a little, as it would between requests. */
 function api(method: string, path: string, token: string, body?: unknown) {
@@ -105,6 +111,11 @@ const storedOrders = (clientOrderId: string) =>
   owner.selectFrom('trading.orders').selectAll().where('client_order_id', '=', clientOrderId).execute();
 
 beforeAll(async () => {
+  const last = await owner
+    .selectFrom('app.audit_log')
+    .select((eb) => eb.fn.max('chain_seq').as('seq'))
+    .executeTakeFirst();
+  auditFrom = last?.seq ?? '0';
   h = await startApi();
   alice = await createUser(h, 'viewer');
   bob = await createUser(h, 'analyst');
@@ -650,7 +661,8 @@ describe('practice settings (admin)', () => {
   it('reads the defaults, saves a change with an audit entry, and opens new accounts with it', async () => {
     const before = await api('GET', '/admin/settings/practice', adminToken);
     expect(before.status).toBe(200);
-    expect(before.body).toEqual(DEFAULT_PRACTICE_SETTINGS);
+    // Phase 18: the simulated futures settings show their defaults until an admin saves their own.
+    expect(before.body).toEqual({ ...DEFAULT_PRACTICE_SETTINGS, futures: DEFAULT_FUTURES_SETTINGS });
     const changed: PracticeSettings = {
       ...DEFAULT_PRACTICE_SETTINGS,
       fees: { ...DEFAULT_PRACTICE_SETTINGS.fees, binance: { maker: '0.00075', taker: '0.00075' } },
@@ -659,8 +671,12 @@ describe('practice settings (admin)', () => {
     try {
       const put = await api('PUT', '/admin/settings/practice', adminToken, changed);
       expect(put.status).toBe(200);
-      expect((await api('GET', '/admin/settings/practice', adminToken)).body).toEqual(changed);
-      const [entry] = await audit('practice');
+      expect((await api('GET', '/admin/settings/practice', adminToken)).body).toEqual({
+        ...changed,
+        futures: DEFAULT_FUTURES_SETTINGS,
+      });
+      // The newest: the futures tests (Phase 18) change these settings too, and share the database.
+      const entry = (await audit('practice')).at(-1);
       expect(entry).toMatchObject({ action: 'settings.updated', target_type: 'setting' });
       expect(entry!.details).toEqual({ before: DEFAULT_PRACTICE_SETTINGS, after: changed });
 
@@ -692,6 +708,7 @@ describe('automatic practice trading (ADR 022, Phase 16)', () => {
     const first = await api('GET', '/practice/automatic', token);
     expect(first.status).toBe(200);
     expect(first.body).toEqual({
+      kind: 'spot',
       enabled: false,
       rules: DEFAULT_AUTO_RULES,
       version: 0,
@@ -1335,6 +1352,7 @@ describe('the audit trail (criterion 14.8)', () => {
       .select('action')
       .distinct()
       .where('action', 'like', 'practice%')
+      .where('chain_seq', '>', auditFrom)
       .execute();
     expect(actions.map((a) => a.action).sort()).toEqual([
       'practice_account.reset_requested',

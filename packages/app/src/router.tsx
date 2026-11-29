@@ -12,6 +12,7 @@ import { Shell } from './layout/shell.js';
 import { isTimeframe } from './lib/analysis.js';
 import {
   readAiSearch,
+  readFuturesSearch,
   readHistorySearch,
   readLiquiditySearch,
   readPracticeSearch,
@@ -155,6 +156,14 @@ const routeTree = rootRoute.addChildren([
     beforeLoad: requireCapability('practice.own'),
     validateSearch: readPracticeSearch,
     component: lazyRouteComponent(() => import('./pages/practice-trading.js'), 'PracticeTradingPage'),
+  }),
+  // Phase 18: simulated futures, long and short, on the user's futures practice account (every role).
+  createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/practice/futures',
+    beforeLoad: requireCapability('practice.own'),
+    validateSearch: readFuturesSearch,
+    component: lazyRouteComponent(() => import('./pages/practice-futures.js'), 'PracticeFuturesPage'),
   }),
   // Phase 15: the user's own account on Binance's Spot Test Network (every role).
   createRoute({

@@ -3,7 +3,7 @@ import type { Histogram, Meter } from '@opentelemetry/api';
 import type { Redis } from 'ioredis';
 import type { Kysely, Updateable } from 'kysely';
 import {
-  type AutoDecision,
+  type AutoDecisionInput,
   DEFAULT_TESTNET_LIMITS,
   PRACTICE_EVENTS_STREAM,
   TESTNET_PAIRS_KEY,
@@ -1586,11 +1586,11 @@ export class TestnetDesk {
     if (!d) return;
     const order = d.order_id ? await this.store.practiceOrder(d.order_id) : null;
     const norm = (v: string | null) => (v === null ? null : dec(v).toString());
-    const decision: AutoDecision = {
+    const decision: AutoDecisionInput = {
       id: d.id,
       setupId: d.setup_id,
       instrumentId: d.instrument_id,
-      pattern: d.pattern as AutoDecision['pattern'],
+      pattern: d.pattern as AutoDecisionInput['pattern'],
       outcome: d.outcome,
       reason: d.reason,
       orderId: d.order_id,

@@ -53,6 +53,10 @@ export const REFUSAL_REASONS = [
   'min_value',
   'not_practice_pair',
   'too_many_open_orders',
+  // Simulated futures (Phase 18, ADR 029).
+  'leverage',
+  'side',
+  'no_position',
 ] as const;
 export const RefusalReasonSchema = z.enum(REFUSAL_REASONS);
 export type RefusalReason = z.infer<typeof RefusalReasonSchema>;
@@ -69,17 +73,31 @@ export const REFUSAL_TEXT: Readonly<Record<RefusalReason, string>> = {
   min_value: 'The order is worth less than the venue’s minimum order value.',
   not_practice_pair: 'This pair is not available for practice orders.',
   too_many_open_orders: 'The account already has the most open orders allowed (200).',
+  leverage: 'The leverage must be 1× to 5×, and the same as the open position’s on this pair.',
+  side: 'A position or an opening order on the other side is already on this pair: close it first.',
+  no_position: 'There is no open position on this pair for the order to reduce.',
 };
 
 /** Open orders allowed per practice account, attached stops and targets included. */
 export const MAX_OPEN_PRACTICE_ORDERS = 200;
 
 export const LiquiditySchema = z.enum(['maker', 'taker']);
-/** `thin_book`: the order took a large share of a thin book; `underlying_closed`: PAXG while gold was closed. */
-export const FillFlagSchema = z.enum(['thin_book', 'underlying_closed']);
+/**
+ * `thin_book`: the order took a large share of a thin book; `underlying_closed`: PAXG while gold was
+ * closed; `liquidation`: a simulated futures position closed by liquidation (Phase 18).
+ */
+export const FillFlagSchema = z.enum(['thin_book', 'underlying_closed', 'liquidation']);
 export type FillFlag = z.infer<typeof FillFlagSchema>;
 
 const PositiveDecimalSchema = DecimalSchema.refine((v) => Number(v) > 0, 'must be above zero');
+
+/** A client's idempotency key: any key but one starting `auto:`, which automatic orders use (ADR 022). */
+const ClientOrderIdSchema = z
+  .string()
+  .trim()
+  .min(8)
+  .max(64)
+  .refine((k) => !k.startsWith('auto:'), 'keys starting "auto:" are kept for automatic orders');
 
 /**
  * `POST /practice/orders`. A market or limit order; a buy may carry a protective `stop` and a
@@ -88,13 +106,7 @@ const PositiveDecimalSchema = DecimalSchema.refine((v) => Number(v) > 0, 'must b
  */
 export const PlacePracticeOrderRequestSchema = z
   .strictObject({
-    /** Any key but one starting `auto:`, which automatic orders use (ADR 022). */
-    clientOrderId: z
-      .string()
-      .trim()
-      .min(8)
-      .max(64)
-      .refine((k) => !k.startsWith('auto:'), 'keys starting "auto:" are kept for automatic orders'),
+    clientOrderId: ClientOrderIdSchema,
     instrumentId: UuidSchema,
     side: OrderSideSchema,
     type: z.enum(['market', 'limit']),
@@ -133,11 +145,18 @@ export const PracticeOrderSchema = z.object({
   /** The buy a stop or target belongs to, and the pair's shared id. */
   parentId: UuidSchema.nullable(),
   ocoGroup: UuidSchema.nullable(),
-  /** `auto`: placed by the user's automatic practice trading (Phase 16, ADR 022). */
-  source: z.enum(['manual', 'setup', 'auto']),
+  /**
+   * `auto`: placed by the user's automatic practice trading (Phase 16, ADR 022); `liquidation`: made by
+   * the engine to close a liquidated futures position (Phase 18, ADR 029).
+   */
+  source: z.enum(['manual', 'setup', 'auto', 'liquidation']),
   setupId: UuidSchema.nullable(),
   /** The gold market was closed when a PAXG order was placed. */
   underlyingClosed: z.boolean(),
+  /** Futures only (Phase 18): it only reduces a position (a close, a stop or a target). */
+  reduceOnly: z.boolean().default(false),
+  /** Futures only: an opening order's leverage, 1–5. */
+  leverage: z.number().int().min(1).max(5).nullable().default(null),
   createdAt: TsSchema,
   updatedAt: TsSchema,
 });
@@ -174,6 +193,8 @@ export type PracticeBalance = z.infer<typeof PracticeBalanceSchema>;
 export const PracticeAccountSchema = z.object({
   id: UuidSchema,
   venue: VenueSchema,
+  /** `futures`: the simulated futures account (Phase 18); every other account is `spot`. */
+  kind: z.enum(['spot', 'futures']).default('spot'),
   /** The starting balances of the current period, by asset. */
   startingBalances: z.record(z.string(), DecimalSchema),
   /** Raised by each reset; history from earlier periods stays visible. */
@@ -220,12 +241,173 @@ export const PracticeFillsQuerySchema = PageQuerySchema.extend({ orderId: UuidSc
 
 export const PracticeResetRequestSchema = z.strictObject({ venue: VenueSchema });
 
-/** Admin settings (`/admin/settings/practice`): fees per venue and the starting balances. */
+// ---------------------------------------------------------------------------------------------
+// Simulated futures (Phase 18, REQUIREMENTS §11 revision 9, ADR 029)
+// ---------------------------------------------------------------------------------------------
+
+/** What every futures screen adds to the practice banner (TRD-26). */
+export const FUTURES_LABEL = 'Futures (simulated): leverage multiplies gains and losses.';
+
+/** The simulation's limits, stated on the futures screens (TRD-26). */
+export const FUTURES_LIMITS =
+  'Simulated on Binance’s spot prices and order books: no funding payments, one maintenance margin rate, and the trade price stands in for the mark price.';
+
+export const PRACTICE_ACCOUNT_KINDS = ['spot', 'futures'] as const;
+export const PracticeAccountKindSchema = z.enum(PRACTICE_ACCOUNT_KINDS);
+export type PracticeAccountKind = z.infer<typeof PracticeAccountKindSchema>;
+
+/** The venues with a futures practice account: Binance, and the replay venue for tests. */
+export const FUTURES_VENUES = ['binance', 'replay'] as const;
+
+/** A futures position's side: a long gains when the price rises, a short when it falls. */
+export const POSITION_SIDES = ['long', 'short'] as const;
+export const PositionSideSchema = z.enum(POSITION_SIDES);
+export type PositionSide = z.infer<typeof PositionSideSchema>;
+
+export const POSITION_STATUSES = ['open', 'closed', 'liquidated'] as const;
+export const PositionStatusSchema = z.enum(POSITION_STATUSES);
+export type PositionStatus = z.infer<typeof PositionStatusSchema>;
+
+/** The highest leverage a futures position may have (proposal 005, F4). */
+export const MAX_LEVERAGE = 5;
+export const LeverageSchema = z.number().int().min(1).max(MAX_LEVERAGE);
+
+/** The futures part of the practice settings (ADR 029). */
+export const FuturesSettingsSchema = z.strictObject({
+  fees: FeeRatesSchema,
+  /** Each futures account's starting balance, in USDT. */
+  startingBalance: PositiveDecimalSchema,
+  /** The maintenance margin as a fraction of a position's value: "0.005" is 0.5 %. */
+  maintenanceMarginRate: DecimalSchema.refine(
+    (v) => Number(v) >= 0 && Number(v) < 0.2,
+    'must be at least 0 and below 0.2',
+  ),
+});
+export type FuturesSettings = z.infer<typeof FuturesSettingsSchema>;
+
+/**
+ * Binance's base-tier USDⓈ-M futures fees, read from its fee page on 2026-11-26 ("Regular User":
+ * 0.0200 % maker, 0.0500 % taker), a 10,000 USDT starting balance, and a 0.5 % maintenance margin
+ * (proposal 005, F3 and F5).
+ */
+export const DEFAULT_FUTURES_SETTINGS: FuturesSettings = {
+  fees: { maker: '0.0002', taker: '0.0005' },
+  startingBalance: '10000',
+  maintenanceMarginRate: '0.005',
+};
+
+/** A simulated futures position, valued at the pair's last price while it is open. */
+export const FuturesPositionSchema = z.object({
+  id: UuidSchema,
+  accountId: UuidSchema,
+  venue: VenueSchema,
+  instrumentId: UuidSchema,
+  side: PositionSideSchema,
+  /** What it still holds: 0 once it is closed. */
+  quantity: DecimalSchema,
+  /** The average price of its opening fills. */
+  entryPrice: DecimalSchema,
+  leverage: LeverageSchema,
+  /** The margin it holds. */
+  margin: DecimalSchema,
+  liquidationPrice: DecimalSchema,
+  status: PositionStatusSchema,
+  /** What its closed parts gained or lost, before fees; a liquidation's loss counts only as far as its margin. */
+  realisedPnl: DecimalSchema,
+  /** The fees its fills paid. */
+  fees: DecimalSchema,
+  lastPrice: DecimalSchema.nullable(),
+  unrealisedPnl: DecimalSchema.nullable(),
+  openedAt: TsSchema,
+  closedAt: TsSchema.nullable(),
+});
+export type FuturesPosition = z.infer<typeof FuturesPositionSchema>;
+
+/** `GET /practice/futures/account`: the futures account (opened on first use) and its figures. */
+export const FuturesAccountViewSchema = z.object({
+  account: PracticeAccountSchema,
+  /** USDT free to use, and held by waiting opening orders. */
+  available: DecimalSchema,
+  reserved: DecimalSchema,
+  /** USDT held as margin by the open positions. */
+  marginInUse: DecimalSchema,
+  /** The open positions' result at the last prices. */
+  unrealisedPnl: DecimalSchema,
+  /** Available + reserved + margin + unrealised result. */
+  equity: DecimalSchema,
+  settings: FuturesSettingsSchema,
+});
+export type FuturesAccountView = z.infer<typeof FuturesAccountViewSchema>;
+
+const limitPriceRule = <T extends { type: 'market' | 'limit'; limitPrice?: string | undefined }>(o: T) =>
+  (o.type === 'limit') === (o.limitPrice !== undefined);
+
+/**
+ * `POST /practice/futures/orders`: a market or limit order that opens or adds to a long or a short,
+ * at its leverage, with an optional protective `stop` and `target` (reduce-only, one cancelling the
+ * other once it fills).
+ */
+export const PlaceFuturesOrderRequestSchema = z
+  .strictObject({
+    clientOrderId: ClientOrderIdSchema,
+    instrumentId: UuidSchema,
+    side: PositionSideSchema,
+    type: z.enum(['market', 'limit']),
+    quantity: PositiveDecimalSchema,
+    leverage: LeverageSchema,
+    limitPrice: PositiveDecimalSchema.optional(),
+    stop: PositiveDecimalSchema.optional(),
+    target: PositiveDecimalSchema.optional(),
+    /** Set when "Practise this setup" filled in the ticket. */
+    setupId: UuidSchema.optional(),
+  })
+  .refine(limitPriceRule, {
+    message: 'a limit order needs a limit price, and a market order takes none',
+    path: ['limitPrice'],
+  });
+export type PlaceFuturesOrderRequest = z.infer<typeof PlaceFuturesOrderRequestSchema>;
+
+/** `POST /practice/futures/positions/{id}/close`: a reduce-only order for all or part of a position. */
+export const CloseFuturesPositionRequestSchema = z
+  .strictObject({
+    clientOrderId: ClientOrderIdSchema,
+    type: z.enum(['market', 'limit']),
+    /** Omitted: all of it. */
+    quantity: PositiveDecimalSchema.optional(),
+    limitPrice: PositiveDecimalSchema.optional(),
+  })
+  .refine(limitPriceRule, {
+    message: 'a limit order needs a limit price, and a market order takes none',
+    path: ['limitPrice'],
+  });
+export type CloseFuturesPositionRequest = z.infer<typeof CloseFuturesPositionRequestSchema>;
+
+export const FuturesPositionsQuerySchema = PageQuerySchema.extend({
+  status: z.enum(['open', 'done', 'all']).default('open'),
+});
+
+/**
+ * Which futures account a request means: the one on Binance, or on the replay venue (the stand-in
+ * the end-to-end tests trade on). One futures account per user and venue, opened on first use.
+ */
+export const FuturesVenueQuerySchema = z.object({ venue: z.enum(FUTURES_VENUES).default('binance') });
+export const FuturesResetRequestSchema = z.strictObject({ venue: z.enum(FUTURES_VENUES) });
+
+/** `practice.position` on the `practice` channel: a futures position that changed. */
+export const PracticePositionMessageSchema = z.object({ position: FuturesPositionSchema });
+
+/** Admin settings (`/admin/settings/practice`): fees per venue, the starting balances, and futures. */
 export const PracticeSettingsSchema = z.strictObject({
   fees: z.record(VenueSchema, FeeRatesSchema),
   startingBalances: z.record(VenueSchema, z.record(z.string(), PositiveDecimalSchema)),
+  /** Phase 18: absent until an admin sets it, and then DEFAULT_FUTURES_SETTINGS applies. */
+  futures: FuturesSettingsSchema.optional(),
 });
 export type PracticeSettings = z.infer<typeof PracticeSettingsSchema>;
+
+/** The futures settings in force: the stored ones, or the defaults. */
+export const futuresSettingsOf = (s: Pick<PracticeSettings, 'futures'> | null | undefined): FuturesSettings =>
+  s?.futures ?? DEFAULT_FUTURES_SETTINGS;
 
 /**
  * Defaults until an admin changes them (ADR 021), and 10,000 in each venue's quote currency
@@ -297,8 +479,20 @@ export const AutoRulesSchema = z.strictObject({
   maxOrdersPerDay: z.number().int().min(1).max(50),
   /** Percent of the period's starting quote balance lost in a UTC day before it pauses until 00:00. */
   dailyLossPct: z.number().min(1).max(10),
+  /**
+   * Futures rules only (Phase 18, ADR 029): the sides it opens, longs on bullish setups and shorts on
+   * bearish ones. Absent on spot rules, which buy on bullish setups only.
+   */
+  directions: z.array(PositionSideSchema).min(1).max(2).optional(),
+  /** Futures rules only: each position's leverage, 1–5. */
+  leverage: LeverageSchema.optional(),
 });
 export type AutoRules = z.infer<typeof AutoRulesSchema>;
+
+/** The kinds of automatic trading a user may run: one on each kind of practice account. */
+export const AUTO_STRATEGY_KINDS = PRACTICE_ACCOUNT_KINDS;
+export const AutoStrategyKindSchema = PracticeAccountKindSchema;
+export type AutoStrategyKind = PracticeAccountKind;
 
 /**
  * Proposal 002's recommended defaults (decisions A4 and A5), with each buy a fixed 10 of the quote
@@ -318,15 +512,30 @@ export const DEFAULT_AUTO_RULES: AutoRules = {
   dailyLossPct: 3,
 };
 
-/** Why a confirmed setup was not traded (ADR 022, checked in this order). */
+/**
+ * Automatic futures trading's defaults (proposal 005: F6 "up and down", F4 1× by default, F8 the
+ * fixed amount as margin): longs and shorts at 1×, on Binance, with the spot defaults otherwise.
+ */
+export const DEFAULT_FUTURES_AUTO_RULES: AutoRules = {
+  ...DEFAULT_AUTO_RULES,
+  directions: ['long', 'short'],
+  leverage: 1,
+};
+
+/**
+ * Why a confirmed setup was not traded (ADR 022, checked in this order). `direction` and
+ * `liquidation` concern automatic futures trading only (ADR 029).
+ */
 export const AUTO_SKIP_REASONS = [
   'paused',
   'pair',
   'pattern',
+  'direction',
   'not_live',
   'data_gap',
   'score',
   'reward',
+  'liquidation',
   'open_limit',
   'daily_orders',
   'size',
@@ -339,11 +548,14 @@ export const AUTO_SKIP_TEXT: Readonly<Record<AutoSkipReason, string>> = {
   paused: 'Paused for the day: the daily loss limit was reached.',
   pair: 'Not one of the pairs in your rules.',
   pattern: 'Not one of the patterns in your rules.',
+  direction: 'Your futures rules do not trade this side (long on bullish setups, short on bearish ones).',
   not_live:
     'Not a live decision: found while the analysis was warming up or catching up, or a mandatory checklist item failed.',
   data_gap: 'The setup was decided over a gap in the market data.',
   score: 'Its checklist score is below your minimum.',
   reward: 'Its reward for the risk at target 1 is below your minimum, or its levels are incomplete.',
+  liquidation:
+    'At your leverage the position would be liquidated before its stop: the stop is at or beyond the liquidation price.',
   open_limit: 'Already at your limit of open automatic trades, or one is open on this pair.',
   daily_orders: 'Already at your limit of automatic orders today.',
   size: 'At your amount or risk per trade, the order is below the pair’s minimum order.',
@@ -389,6 +601,10 @@ export const AutoDecisionSchema = z.object({
   /** The rules' version the decision used. */
   strategyVersion: z.number().int().nonnegative(),
   decidedAt: TsSchema,
+  /** The automatic trading that decided: `futures` (Phase 18) or `spot`. */
+  kind: AutoStrategyKindSchema.default('spot'),
+  /** Futures only: the side it would open, `long` on a bullish setup and `short` on a bearish one. */
+  direction: PositionSideSchema.nullable().default(null),
   /**
    * A placed buy's copy on the test network (ADR 028), for a user who switched it on: `pending`
    * until the broker's test-network desk takes it up, then `sent` (with the test-network buy) or
@@ -419,8 +635,10 @@ export const AUTO_TESTNET_UNAVAILABLE_TEXT: Readonly<Record<AutoTestnetUnavailab
   test_network_off: 'The test network is switched off on this server.',
 };
 
-/** `GET /practice/automatic`. */
+/** `GET /practice/automatic`, and `GET /practice/automatic/futures` (Phase 18). */
 export const PracticeStrategySchema = z.object({
+  /** `futures`: automatic futures trading, on the futures practice account (ADR 029). */
+  kind: AutoStrategyKindSchema.default('spot'),
   enabled: z.boolean(),
   rules: AutoRulesSchema,
   /** Raised by every change; a change names the version it was based on. */
@@ -454,7 +672,10 @@ export type AutoSwitchOnRequest = z.infer<typeof AutoSwitchOnRequestSchema>;
 
 export const AutoDecisionsQuerySchema = PageQuerySchema;
 
-/** `practice.automatic` on the `practice` channel: a decision, a pause, or a stop. */
+/**
+ * `practice.automatic` on the `practice` channel: a decision, a pause, a stop, or (automatic futures
+ * trading) its positions closed by "Close all". `kind` says which automatic trading; `spot` when absent.
+ */
 export const PracticeAutomaticMessageSchema = z.discriminatedUnion('event', [
   z.object({ event: z.literal('decision'), decision: AutoDecisionSchema }),
   /** `at`: when the trade that reached the daily loss limit closed. */
@@ -464,7 +685,24 @@ export const PracticeAutomaticMessageSchema = z.discriminatedUnion('event', [
     until: TsSchema,
     result: DecimalSchema,
     asset: z.string(),
+    kind: AutoStrategyKindSchema.default('spot'),
   }),
-  z.object({ event: z.literal('stopped'), cancelled: z.number().int().nonnegative() }),
+  z.object({
+    event: z.literal('stopped'),
+    cancelled: z.number().int().nonnegative(),
+    kind: AutoStrategyKindSchema.default('spot'),
+  }),
+  z.object({
+    event: z.literal('closed'),
+    kind: z.literal('futures'),
+    /** How many automatic positions "Close all" sent market orders for. */
+    closed: z.number().int().nonnegative(),
+  }),
 ]);
 export type PracticeAutomaticMessage = z.infer<typeof PracticeAutomaticMessageSchema>;
+/**
+ * A message or decision as a sender may write it: the defaulted fields (`kind`, `direction`) may be
+ * left out, so spot messages keep the shape they had before Phase 18.
+ */
+export type PracticeAutomaticMessageInput = z.input<typeof PracticeAutomaticMessageSchema>;
+export type AutoDecisionInput = z.input<typeof AutoDecisionSchema>;

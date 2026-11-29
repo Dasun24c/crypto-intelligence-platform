@@ -262,6 +262,7 @@ describe('practice trading rows (migration 0012)', () => {
     expect(account).toEqual({
       id: holder,
       venue: 'coinbase',
+      kind: 'spot',
       startingBalances: { USD: '500' },
       resetEpoch: 1,
       balances: [

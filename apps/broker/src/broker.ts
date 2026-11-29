@@ -4,9 +4,11 @@ import type { Kysely } from 'kysely';
 import { PRACTICE_COMMANDS_STREAM } from '@cip/contracts/practice-commands';
 import {
   ANALYSIS_EVENTS_STREAM,
-  type AutoDecision,
+  type AutoDecisionInput,
+  type FuturesPosition,
+  futuresSettingsOf,
   PRACTICE_EVENTS_STREAM,
-  type PracticeAutomaticMessage,
+  type PracticeAutomaticMessageInput,
   type PracticeSettings,
   SetupTransitionMessageSchema,
   type Venue,
@@ -17,6 +19,7 @@ import { FencedLease, type HeartbeatProbe, LEASE_RENEW_MS, type Logger } from '@
 import {
   type AutoContext,
   autoDigestLines,
+  type AutoMarket,
   type AutoResult,
   type AutoSetup,
   autoSetup,
@@ -24,6 +27,8 @@ import {
   compareStreamIds,
   type EngineAccount,
   type EngineConfig,
+  type EnginePosition,
+  type FuturesConfig,
   type JournalInput,
   type Outputs,
   PaperEngine,
@@ -281,16 +286,26 @@ export class Broker {
       rules: (id) => this.market.rules(id),
       fees: (venue) => this.settings!.fees[venue as Venue] ?? { maker: '0', taker: '0' },
       fillId,
+      futures: () => this.futuresConfig(),
+      nameId,
     });
     const { engine: accounts, info } = await this.store.accounts();
     const orders = await this.store.liveOrders();
-    engine.load(accounts, orders);
+    const positions = await this.store.openPositions();
+    engine.load(accounts, orders, positions);
     const trader = new AutoTrader(engine, { nameId });
     const auto = await this.store.autoSnapshot(info, this.now());
     trader.load(auto);
     this.testnetOn = await this.store.testnetSwitches();
     const config = this.config();
-    await this.store.journalLoad(epoch, { kind: 'load', accounts, orders, auto, config });
+    await this.store.journalLoad(epoch, {
+      kind: 'load',
+      accounts,
+      orders,
+      auto,
+      config,
+      ...(positions.length ? { positions } : {}),
+    });
     this.journalled = JSON.stringify(config);
     this.pendingConfig = null;
     this.accounts = info;
@@ -578,19 +593,44 @@ export class Broker {
     } else if (type === 'reset' && f['accountId']) {
       const accountId = f['accountId'];
       const loaded = await this.ensureAccount(engine, accountId);
-      const venue = this.accounts.get(accountId)?.venue;
+      const info = this.accounts.get(accountId);
+      const venue = info?.venue;
       if (venue) {
         const at = this.now();
-        const starting = { ...(this.settings!.startingBalances[venue as Venue] ?? {}) };
+        // A futures account starts again at the futures starting balance (ADR 029).
+        const starting =
+          info.kind === 'futures'
+            ? { USDT: futuresSettingsOf(this.settings).startingBalance }
+            : { ...(this.settings!.startingBalances[venue as Venue] ?? {}) };
         config = this.config();
-        outputs = engine.reset(accountId, starting);
+        outputs = engine.reset(accountId, starting, at);
         auto = trader.observe(outputs, at);
         resets.push({ accountId, epoch: engine.account(accountId).epoch, starting });
         input = { kind: 'reset', accountId, starting, at, ...(loaded ? { accounts: [loaded] } : {}) };
       }
+    } else if (type === 'close_auto' && f['user']) {
+      // "Close all" (ADR 029): automatic futures trading's open positions close at market, each
+      // against its pair's market as read now (journalled with the input).
+      const strategy = await this.store.strategyFor(f['user'], 'futures');
+      if (strategy) {
+        const at = this.now();
+        const markets: Record<string, AutoMarket> = {};
+        for (const t of trader.openTrades(strategy.id))
+          if (!markets[t.instrumentId])
+            markets[t.instrumentId] = {
+              health: this.market.healthOf(t.instrumentId),
+              book: await this.market.book(t.instrumentId),
+              lastTrade: this.tradeCursors.get(t.instrumentId) ?? '0-0',
+            };
+        config = this.config();
+        auto = trader.closeAll(strategy.id, markets, at);
+        outputs = auto.outputs;
+        input = { kind: 'close_all', strategyId: strategy.id, markets, at };
+      }
     } else if ((type === 'strategy' || type === 'stop_auto') && f['user']) {
       // A user's automatic trading changed (ADR 022): read it again, in order with everything else.
-      const strategy = await this.store.strategyFor(f['user']);
+      // `kind` names which: spot (also when absent) or futures (ADR 029).
+      const strategy = await this.store.strategyFor(f['user'], f['kind'] === 'futures' ? 'futures' : 'spot');
       if (strategy) {
         const loaded = strategy.accountId ? await this.ensureAccount(engine, strategy.accountId) : null;
         const at = this.now();
@@ -602,8 +642,13 @@ export class Broker {
         input = { kind: 'strategy', strategy, stop, at, ...(loaded ? { accounts: [loaded] } : {}) };
       }
     }
-    // A strategy change is journalled even when it changed no order: the auto-trader's state did.
-    if (!input || !outputs || (isEmpty(outputs) && !resets.length && input.kind !== 'strategy')) {
+    // A strategy change or a "Close all" is journalled even when it changed no order: the
+    // auto-trader's state did.
+    if (
+      !input ||
+      !outputs ||
+      (isEmpty(outputs) && !resets.length && input.kind !== 'strategy' && input.kind !== 'close_all')
+    ) {
       // Nothing to do (already taken up, unknown, or a cancel of a finished order): move on.
       this.commandsCursor = id;
       await this.store.saveCursors(epoch, { commands: id });
@@ -616,7 +661,7 @@ export class Broker {
       outputs,
       { commands: id },
       resets,
-      { submittedAt: input.kind === 'strategy' ? null : streamMs(id), auto },
+      { submittedAt: input.kind === 'strategy' || input.kind === 'close_all' ? null : streamMs(id), auto },
     );
     this.commandsCursor = id;
   }
@@ -633,12 +678,19 @@ export class Broker {
     }
   }
 
-  /** The rules and fees the engine reads now. */
+  /** The rules and fees the engine reads now, futures settings included (ADR 029). */
   private config(): EngineConfig {
     return {
       rules: this.market.rulesList(),
       fees: Object.fromEntries(Object.entries(this.settings?.fees ?? {})),
+      futures: this.futuresConfig(),
     };
+  }
+
+  /** The futures fees and maintenance margin rate in force: the stored settings or the defaults. */
+  private futuresConfig(): FuturesConfig {
+    const f = futuresSettingsOf(this.settings);
+    return { fees: { ...f.fees }, maintenanceMarginRate: f.maintenanceMarginRate };
   }
 
   /**
@@ -757,6 +809,33 @@ export class Broker {
         targetId: p.strategyId,
         details: { userId: p.userId, until: p.until, result: p.result, asset: p.asset },
       })),
+      // Simulated futures (ADR 029): each liquidation, and each "Close all".
+      ...(outputs.positions ?? [])
+        .filter((p) => p.status === 'liquidated')
+        .map((p) => ({
+          action: 'practice_position.liquidated',
+          targetType: 'practice_account' as const,
+          targetId: p.accountId,
+          details: {
+            positionId: p.id,
+            instrumentId: p.instrumentId,
+            side: p.side,
+            leverage: p.leverage,
+            entryPrice: p.entryPrice,
+            liquidationPrice: p.liquidationPrice,
+            realised: p.realised,
+          },
+        })),
+      ...(auto?.closed
+        ? [
+            {
+              action: 'practice_auto.closed_all',
+              targetType: 'practice_strategy' as const,
+              targetId: auto.closed.strategyId,
+              details: { userId: auto.closed.userId, closed: auto.closed.closed },
+            },
+          ]
+        : []),
     ];
     await this.store.apply({
       epoch,
@@ -862,13 +941,16 @@ export class Broker {
       for (const account of await practiceAccounts(this.o.db, accountRows))
         add(userOf(account.id), 'practice.account', { account });
     }
-    const automatic = (user: string, m: PracticeAutomaticMessage) => add(user, 'practice.automatic', m);
+    for (const p of outputs.positions ?? [])
+      add(userOf(p.accountId), 'practice.position', { position: positionMessage(p, venueOf(p.accountId)) });
+    // Spot messages keep the shape they had before Phase 18: `kind` and `direction` only on futures ones.
+    const automatic = (user: string, m: PracticeAutomaticMessageInput) => add(user, 'practice.automatic', m);
     const decisions = auto?.decisions ?? [];
     const trees = await this.store.withLegs(
       decisions.map((d) => d.orderId).filter((id): id is string => id !== null),
     );
     for (const d of decisions) {
-      const decision: AutoDecision = {
+      const decision: AutoDecisionInput = {
         id: d.id,
         setupId: d.setupId,
         instrumentId: d.instrumentId,
@@ -879,6 +961,7 @@ export class Broker {
         order: d.orderId ? autoOrderOf(d.orderId, trees) : null,
         strategyVersion: d.strategyVersion,
         decidedAt: d.decidedAt,
+        ...(d.kind === 'futures' ? { kind: 'futures' as const, direction: d.direction ?? null } : {}),
         testnet:
           handoff?.has(d.id) === true
             ? { state: 'pending', reason: null, orderId: null, priceGapPct: null }
@@ -887,11 +970,50 @@ export class Broker {
       automatic(d.userId, { event: 'decision', decision });
     }
     for (const p of auto?.pauses ?? [])
-      automatic(p.userId, { event: 'paused', at: p.at, until: p.until, result: p.result, asset: p.asset });
+      automatic(p.userId, {
+        event: 'paused',
+        at: p.at,
+        until: p.until,
+        result: p.result,
+        asset: p.asset,
+        ...(this.trader?.strategy(p.strategyId)?.kind === 'futures' ? { kind: 'futures' as const } : {}),
+      });
     if (auto?.stopped)
-      automatic(auto.stopped.userId, { event: 'stopped', cancelled: auto.stopped.cancelled });
+      automatic(auto.stopped.userId, {
+        event: 'stopped',
+        cancelled: auto.stopped.cancelled,
+        ...(auto.stopped.kind === 'futures' ? { kind: 'futures' as const } : {}),
+      });
+    if (auto?.closed)
+      automatic(auto.closed.userId, { event: 'closed', kind: 'futures', closed: auto.closed.closed });
     await pipe.exec();
   }
+}
+
+/**
+ * A futures position as the `practice` channel carries it (ADR 029). The broker sends no price: the
+ * page values an open position at the live price it already shows.
+ */
+export function positionMessage(p: EnginePosition, venue: Venue): FuturesPosition {
+  return {
+    id: p.id,
+    accountId: p.accountId,
+    venue,
+    instrumentId: p.instrumentId,
+    side: p.side,
+    quantity: p.quantity,
+    entryPrice: p.entryPrice,
+    leverage: p.leverage,
+    margin: p.margin,
+    liquidationPrice: p.liquidationPrice,
+    status: p.status,
+    realisedPnl: p.realised,
+    fees: p.fees,
+    lastPrice: null,
+    unrealisedPnl: null,
+    openedAt: p.openedAt,
+    closedAt: p.closedAt,
+  };
 }
 
 /** A buy's size and its three prices, from it and its legs. */
@@ -905,7 +1027,7 @@ export function autoOrderOf(
     limit_price: string | null;
     stop_price: string | null;
   }[],
-): AutoDecision['order'] {
+): AutoDecisionInput['order'] {
   const buy = rows.find((r) => r.id === buyId);
   if (!buy?.limit_price) return null;
   const leg = (type: string) => rows.find((r) => r.parent_id === buyId && r.type === type);

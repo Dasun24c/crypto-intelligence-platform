@@ -87,6 +87,45 @@ const said = (table: Readonly<Record<string, string>>, reason: string | null, fa
 /** A sentence continued after a colon: its first letter in lower case. */
 const continued = (sentence: string) => sentence.charAt(0).toLowerCase() + sentence.slice(1);
 
+const FUTURES_NOTE = 'Simulated futures: no real money.';
+
+/** A simulated futures order or position (Phase 18, ADR 029), in words. */
+function futuresMessage(
+  source: Extract<AlertSource, { kind: 'practice' }>,
+  f: NonNullable<Extract<AlertSource, { kind: 'practice' }>['futures']>,
+): { title: string; body: string } {
+  const name = source.instrument.name;
+  const at = f.leverage ? ` at ${f.leverage}×` : '';
+  switch (source.event) {
+    case 'auto_placed':
+      return {
+        title: `${name}: automatic futures ${f.position} placed`,
+        body: `Your automatic futures trading placed a ${f.position}${at}: a limit ${source.side} of ${source.quantity} at ${source.price}, with its stop and target, on a setup that matched your rules. ${FUTURES_NOTE}`,
+      };
+    case 'liquidated':
+      return {
+        title: `${name}: futures ${f.position} liquidated`,
+        body: `Your ${f.position}${at} reached its liquidation price, about ${source.price}, and was closed at market. It lost its margin and no more. ${FUTURES_NOTE}`,
+      };
+    case 'stop_filled':
+    case 'target_filled':
+      return {
+        title: `${name}: futures ${source.event === 'stop_filled' ? 'stop' : 'target'} reached`,
+        body: `Your ${f.position}'s ${source.event === 'stop_filled' ? 'stop' : 'target'} closed ${source.quantity} at ${source.price} on average. ${FUTURES_NOTE}`,
+      };
+    case 'order_done':
+      return f.reduceOnly
+        ? {
+            title: `${name}: futures ${f.position} closed`,
+            body: `Closed ${source.quantity} of your ${f.position} at ${source.price} on average. ${FUTURES_NOTE}`,
+          }
+        : {
+            title: `${name}: futures ${f.position} filled`,
+            body: `${f.position === 'long' ? 'Bought' : 'Sold'} ${source.quantity}${at} at ${source.price} on average, opening or adding to your ${f.position}. ${FUTURES_NOTE}`,
+          };
+  }
+}
+
 /** An automatic trade's copy on the test network (ADR 028). */
 function testnetMessage(source: Extract<AlertSource, { kind: 'testnet_auto' }>): {
   title: string;
@@ -237,6 +276,7 @@ export function describe(
         body: source.detail,
       };
     case 'practice': {
+      if (source.futures) return futuresMessage(source, source.futures);
       if (source.event === 'auto_placed')
         return {
           title: `${source.instrument.name}: automatic practice buy placed`,

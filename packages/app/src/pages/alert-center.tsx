@@ -881,10 +881,11 @@ function ConditionFields({
         </p>
       );
     case 'practice_exit':
+      // A liquidation ends a simulated futures position (Phase 18), as a stop or target can.
       return (
         <Checks
-          legend="When your practice order's"
-          options={['stop', 'target'] as const}
+          legend="When your practice order's stop or target sells, or a futures position is"
+          options={['stop', 'target', 'liquidation'] as const}
           selected={c.on}
           onChange={(v) => onChange({ ...c, on: v ?? [] })}
         />

@@ -6,6 +6,7 @@ import {
   type AutoDecision,
   AutoDecisionsQuerySchema,
   AutoSwitchOnRequestSchema,
+  futuresSettingsOf,
   type Page,
   PlacePracticeOrderRequestSchema,
   type PracticeAccount,
@@ -38,7 +39,8 @@ const meta = (req: ApiRequest): RequestMeta => ({ ip: clientIp(req), userAgent: 
 /**
  * Practice trading (API contracts §3 "Practice trading", REQUIREMENTS §11, ADR 021): simulated spot
  * orders on the signed-in user's own practice account. Every role has one; nobody, admins
- * included, reaches another user's. Nothing here reaches an exchange.
+ * included, reaches another user's. Nothing here reaches an exchange. These routes read and change
+ * the spot accounts only; the simulated futures account has its own (`futures.controller.ts`).
  */
 @Controller('practice')
 @Access('practice.own')
@@ -206,8 +208,9 @@ export class PracticeAutomaticController {
 }
 
 /**
- * Practice fees per venue and the starting balances (ADR 021). The broker applies a change within
- * about 30 s; starting balances apply to accounts opened or reset afterwards. Audited.
+ * Practice fees per venue and the starting balances (ADR 021), and the simulated futures fees,
+ * starting balance and maintenance margin rate (ADR 029). The broker applies a change within about
+ * 30 s; starting balances apply to accounts opened or reset afterwards. Audited.
  */
 @Controller('admin/settings/practice')
 @Access('settings.manage')
@@ -219,19 +222,26 @@ export class AdminPracticeSettingsController {
     @Inject(CLOCK) private readonly clock: Clock,
   ) {}
 
+  /** The settings in force: the futures part shows its defaults until an admin saves their own. */
   @Get()
-  get(): Promise<PracticeSettings> {
-    return this.repo.settings();
+  async get(): Promise<PracticeSettings> {
+    return inForce(await this.repo.settings());
   }
 
+  /**
+   * Saves the settings. A body without `futures` keeps the futures settings already saved, so a
+   * client that does not know them cannot reset them by accident.
+   */
   @Put()
   async put(
     @Body(new ZodPipe(PracticeSettingsSchema)) body: PracticeSettings,
     @Req() req: ApiRequest,
   ): Promise<PracticeSettings> {
     const before = await this.repo.settings();
+    const after: PracticeSettings =
+      body.futures || !before.futures ? body : { ...body, futures: before.futures };
     await this.db.transaction().execute(async (trx) => {
-      await this.repo.saveSettings(trx, body, req.user!.id, new Date(this.clock()));
+      await this.repo.saveSettings(trx, after, req.user!.id, new Date(this.clock()));
       await this.audit.record(
         {
           actorType: 'user',
@@ -241,11 +251,13 @@ export class AdminPracticeSettingsController {
           targetId: PRACTICE_SETTINGS_KEY,
           ip: clientIp(req),
           userAgent: userAgent(req),
-          details: { before, after: body },
+          details: { before, after },
         },
         trx,
       );
     });
-    return body;
+    return inForce(after);
   }
 }
+
+const inForce = (s: PracticeSettings): PracticeSettings => ({ ...s, futures: futuresSettingsOf(s) });

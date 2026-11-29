@@ -38,6 +38,7 @@ function account(
   return {
     id: id(venue === 'binance' ? 900 : 901),
     venue,
+    kind: 'spot',
     startingBalances: { [quote]: '10000' },
     resetEpoch,
     balances,
@@ -66,6 +67,8 @@ function order(n: number, extra: Partial<PracticeOrder> = {}): PracticeOrder {
     source: 'manual',
     setupId: null,
     underlyingClosed: false,
+    reduceOnly: false,
+    leverage: null,
     createdAt: T + n,
     updatedAt: T + n,
     ...extra,
@@ -92,6 +95,7 @@ function fill(n: number, o: PracticeOrder, extra: Partial<PracticeFill> = {}): P
 }
 
 const STRATEGY: PracticeStrategy = {
+  kind: 'spot',
   enabled: false,
   rules: DEFAULT_AUTO_RULES,
   version: 0,
@@ -297,6 +301,55 @@ describe('Practice Trading (Phase 14)', () => {
     await waitFor(() => expect(binance.getByText('9,000')).toBeTruthy());
   });
 
+  it('keeps the futures account, its orders and its automatic trading out of the spot screens (Phase 18)', async () => {
+    const futures: PracticeAccount = {
+      ...account('binance', [{ asset: 'USDT', available: '7000', reserved: '0' }]),
+      id: id(950),
+      kind: 'futures',
+    };
+    api({
+      extra: {
+        'GET /api/v1/practice/account': {
+          accounts: [BINANCE, COINBASE, futures],
+          fees: DEFAULT_PRACTICE_SETTINGS.fees,
+        },
+      },
+    });
+    const { server } = await practicePage();
+    await waitFor(() => expect(server.subscribed()).toContain(channels.practice));
+    await waitFor(() => expect(screen.getByText('No open practice orders.')).toBeTruthy());
+    // One balance per venue: the futures account has its own tab.
+    expect(screen.getAllByRole('table', { name: 'Binance practice balances' })).toHaveLength(1);
+
+    // A futures opening order (it carries a leverage), a futures close (it only reduces), the futures
+    // account, and an automatic futures decision: none of them is spot's.
+    server.push(channels.practice, 'practice.order', { order: order(60, { leverage: 2 }) });
+    server.push(channels.practice, 'practice.order', {
+      order: order(61, { side: 'sell', reduceOnly: true, type: 'market', limitPrice: null }),
+    });
+    server.push(channels.practice, 'practice.account', {
+      account: { ...futures, balances: [{ asset: 'USDT', available: '5', reserved: '0' }] },
+    });
+    server.push(channels.practice, 'practice.automatic', {
+      event: 'decision',
+      decision: decision(10, {
+        outcome: 'placed',
+        reason: null,
+        kind: 'futures',
+        direction: 'short',
+        orderId: id(62),
+        order: { quantity: '1', limitPrice: '99', stop: '101', target: '95' },
+      }),
+    });
+    // A spot order still arrives.
+    server.push(channels.practice, 'practice.order', { order: order(63) });
+    await waitFor(() => expect(openTable().getAllByRole('row')).toHaveLength(2));
+    expect(screen.getAllByRole('table', { name: 'Binance practice balances' })).toHaveLength(1);
+    const binance = within(screen.getByRole('table', { name: 'Binance practice balances' }));
+    expect(binance.getByText('10,000', { selector: 'td:nth-child(2)' })).toBeTruthy();
+    expect(screen.queryByText(/Automatic practice buy placed/)).toBeNull();
+  });
+
   it('fills in the ticket from a setup and submits nothing until the user confirms (14.6)', async () => {
     const { find } = api({
       extra: {
@@ -446,6 +499,8 @@ const decision = (n: number, extra: Partial<AutoDecision> = {}): AutoDecision =>
   order: null,
   strategyVersion: 1,
   decidedAt: T + n,
+  kind: 'spot',
+  direction: null,
   testnet: null,
   ...extra,
 });

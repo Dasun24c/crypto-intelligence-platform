@@ -134,7 +134,11 @@ export type AlertSource =
       userId: string;
       instrument: InstrumentRef;
       at: number;
-      event: 'order_done' | 'stop_filled' | 'target_filled' | 'auto_placed';
+      /**
+       * `liquidated` (simulated futures, Phase 18): one of the user's futures positions was
+       * liquidated; `orderId` is then the position's id and `price` its liquidation price.
+       */
+      event: 'order_done' | 'stop_filled' | 'target_filled' | 'auto_placed' | 'liquidated';
       orderId: string;
       side: 'buy' | 'sell';
       /** What it filled, and at what average price. */
@@ -142,6 +146,11 @@ export type AlertSource =
       price: string;
       /** When the analyzer read it: a fill read long after (a catch-up) is labelled late. */
       processedAt: number;
+      /**
+       * Simulated futures only (ADR 029): the position's side, whether the order only reduced it,
+       * and an opening order's (or the position's) leverage.
+       */
+      futures?: { position: 'long' | 'short'; reduceOnly: boolean; leverage: number | null };
     }
   /**
    * A user's automatic practice trading paused at their daily loss limit (ADR 022), until `until`

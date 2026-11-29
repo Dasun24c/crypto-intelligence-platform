@@ -79,10 +79,21 @@ export interface EngineOrder {
   underlyingClosed: boolean;
   /** How many fills it has had, for deterministic fill ids. */
   fillCount: number;
+  /** Futures only (ADR 029): it only reduces a position (a close, a stop or a target). */
+  reduceOnly?: boolean;
+  /** Futures only: an opening order's leverage. */
+  leverage?: number | null;
+  /** Futures only: made by the engine to close a liquidated position (stored with source `liquidation`). */
+  liquidation?: boolean;
 }
 
-/** A reset starts a new period (`epoch`) with `start` entries; earlier periods keep their entries. */
-export type LedgerReason = 'start' | 'reserve' | 'release' | 'fill' | 'fee';
+/**
+ * A reset starts a new period (`epoch`) with `start` entries; earlier periods keep their entries.
+ * Futures accounts (ADR 029) add `margin` (held by a position, or released by a close), `realised`
+ * (a close's result) and `liquidation` (a close's loss beyond its margin, credited back).
+ */
+export type LedgerReason =
+  'start' | 'reserve' | 'release' | 'fill' | 'fee' | 'margin' | 'realised' | 'liquidation';
 
 /** One change of an available balance. The available balance is the sum of its entries. */
 export interface LedgerEntry {
@@ -111,15 +122,45 @@ export interface EngineFill {
   at: number;
 }
 
-/** What one input changed: the orders as they now are, new fills and ledger entries. */
+/** A simulated futures position (ADR 029), as the engine holds it. */
+export interface EnginePosition {
+  id: string;
+  accountId: string;
+  instrumentId: string;
+  /** The account's period it belongs to. */
+  epoch: number;
+  side: 'long' | 'short';
+  /** What it still holds: "0" once it is closed. */
+  quantity: DecimalString;
+  /** The average price of its opening fills. */
+  entryPrice: DecimalString;
+  leverage: number;
+  margin: DecimalString;
+  liquidationPrice: DecimalString;
+  status: 'open' | 'closed' | 'liquidated';
+  /** What its closes gained or lost, before fees. */
+  realised: DecimalString;
+  /** The fees its fills paid. */
+  fees: DecimalString;
+  openedAt: number;
+  closedAt: number | null;
+}
+
+/**
+ * What one input changed: the orders as they now are, new fills and ledger entries, and (futures
+ * accounts only, ADR 029) the positions as they now are.
+ */
 export interface Outputs {
   orders: EngineOrder[];
   fills: EngineFill[];
   ledger: LedgerEntry[];
+  positions?: EnginePosition[];
 }
 
 export interface EngineAccount {
   id: string;
+  /** `futures`: a simulated futures account (ADR 029). Absent on spot accounts. */
+  kind?: 'spot' | 'futures';
   venue: string;
   epoch: number;
   /** Available balances by asset. */
@@ -144,6 +185,17 @@ export interface NewOrder {
   stop: { id: string; price: DecimalString } | null;
   target: { id: string; price: DecimalString } | null;
   ocoGroup: string | null;
+  /** Futures only (ADR 029): a close, which only reduces the position. It carries no stop or target. */
+  reduceOnly?: boolean;
+  /** Futures only: an opening order's leverage, 1–5. */
+  leverage?: number | null;
+}
+
+/** The futures settings the engine reads (ADR 029). */
+export interface FuturesConfig {
+  fees: FeeRates;
+  /** A fraction of a position's value: "0.005" is 0.5 %. */
+  maintenanceMarginRate: DecimalString;
 }
 
 export interface EngineOptions {
@@ -153,4 +205,8 @@ export interface EngineOptions {
   fillId: (orderId: string, n: number) => string;
   /** Open orders an account may have at once. */
   maxOpenOrders?: number;
+  /** The futures fees and maintenance margin rate (ADR 029); defaults when absent. */
+  futures?: () => FuturesConfig;
+  /** A name-based id for what the engine makes itself (positions, liquidation orders), so a replay gets the same ids. */
+  nameId?: (name: string) => string;
 }

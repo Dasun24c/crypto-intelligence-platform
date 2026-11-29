@@ -4,6 +4,7 @@ export {
   type AutoDay,
   type AutoDecisionRecord,
   autoDigestLines,
+  type AutoMarket,
   type AutoOptions,
   type AutoOrderRow,
   type AutoOutcome,
@@ -18,14 +19,17 @@ export {
   DECIDED_TTL_MS,
   EMPTY_AUTO_SNAPSHOT,
   emptyAutoResult,
+  futuresLevels,
   nextUtcMidnight,
   orderLevels,
   realized,
+  realizedTrade,
   utcDay,
 } from './auto.js';
 export { bestPrice, isThin, opposite, type Part, take, type Taken, THIN_BAND, THIN_SHARE } from './book.js';
 export { fillDigestLine } from './digest.js';
 export { holdRate, PaperEngine } from './engine.js';
+export { DEFAULT_FUTURES_CONFIG, FUTURES_ASSET, FuturesBook, marginRate } from './futures.js';
 export { type HealthInput, practiceHealth } from './health.js';
 export {
   applyInput,
@@ -41,7 +45,9 @@ export type {
   EngineFill,
   EngineOptions,
   EngineOrder,
+  EnginePosition,
   FeeRates,
+  FuturesConfig,
   Health,
   InstrumentRules,
   LedgerEntry,

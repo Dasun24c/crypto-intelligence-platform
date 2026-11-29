@@ -1,7 +1,20 @@
 import { type Kysely, sql } from 'kysely';
-import type { FillFlag, PracticeAccount, PracticeFill, PracticeOrder, RefusalReason } from '@cip/contracts';
+import type {
+  FillFlag,
+  FuturesPosition,
+  PracticeAccount,
+  PracticeFill,
+  PracticeOrder,
+  RefusalReason,
+} from '@cip/contracts';
 import { dec } from '@cip/domain';
-import type { Database, TradingAccountRow, TradingFillRow, TradingOrderRow } from './types.js';
+import type {
+  Database,
+  TradingAccountRow,
+  TradingFillRow,
+  TradingOrderRow,
+  TradingPositionRow,
+} from './types.js';
 
 /**
  * Practice trading (data model §10, ADR 021): row mappings and balance queries shared by the api
@@ -39,8 +52,46 @@ export function orderFromRow(r: TradingOrderRow, venue: PracticeOrder['venue']):
     source: r.source,
     setupId: r.setup_id,
     underlyingClosed: r.underlying_closed,
+    reduceOnly: r.reduce_only ?? false,
+    leverage: r.leverage ?? null,
     createdAt: ms(r.created_at),
     updatedAt: ms(r.updated_at),
+  };
+}
+
+/**
+ * A futures position as the api and the `practice` channel describe it (ADR 029), valued at the
+ * pair's last price while it is open.
+ */
+export function positionFromRow(
+  r: TradingPositionRow,
+  venue: FuturesPosition['venue'],
+  lastPrice: string | null,
+): FuturesPosition {
+  const quantity = dec(r.quantity);
+  const entry = dec(r.entry_price);
+  const unrealised =
+    r.status === 'open' && lastPrice !== null
+      ? (r.side === 'long' ? dec(lastPrice).minus(entry) : entry.minus(lastPrice)).times(quantity)
+      : null;
+  return {
+    id: r.id,
+    accountId: r.account_id,
+    venue,
+    instrumentId: r.instrument_id,
+    side: r.side,
+    quantity: quantity.toString(),
+    entryPrice: entry.toString(),
+    leverage: r.leverage,
+    margin: dec(r.margin).toString(),
+    liquidationPrice: dec(r.liquidation_price).toString(),
+    status: r.status,
+    realisedPnl: dec(r.realised).toString(),
+    fees: dec(r.fees).toString(),
+    lastPrice: r.status === 'open' && lastPrice !== null ? dec(lastPrice).toString() : null,
+    unrealisedPnl: unrealised === null ? null : unrealised.round(8).toString(),
+    openedAt: ms(r.opened_at),
+    closedAt: r.closed_at ? ms(r.closed_at) : null,
   };
 }
 
@@ -82,7 +133,10 @@ export async function availableBalances(
   return out;
 }
 
-/** What the accounts' live orders hold, by asset: quote for buys, base for sells. */
+/**
+ * What the accounts' live orders hold, by asset: quote for buys, base for sells; on a futures
+ * account (ADR 029), USDT for every opening order.
+ */
 export async function reservedBalances(
   db: Kysely<Database>,
   accountIds: readonly string[],
@@ -92,9 +146,12 @@ export async function reservedBalances(
   const rows = await db
     .selectFrom('trading.orders as o')
     .innerJoin('market.instruments as i', 'i.id', 'o.instrument_id')
+    .innerJoin('trading.accounts as a', 'a.id', 'o.account_id')
     .select([
       'o.account_id',
-      sql<string>`CASE WHEN o.side = 'buy' THEN i.quote_asset ELSE i.base_asset END`.as('asset'),
+      sql<string>`CASE WHEN o.side = 'buy' OR a.kind = 'futures' THEN i.quote_asset ELSE i.base_asset END`.as(
+        'asset',
+      ),
       sql<string>`sum(o.reserved)`.as('total'),
     ])
     .where('o.account_id', 'in', accountIds)
@@ -118,6 +175,7 @@ export function accountFrom(
   return {
     id: a.id,
     venue: a.venue_id,
+    kind: a.kind ?? 'spot',
     startingBalances: a.starting_balances,
     resetEpoch: a.reset_epoch,
     balances: assets.map((asset) => ({

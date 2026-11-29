@@ -22,6 +22,11 @@ import {
 } from './alerts/alerts.controller.js';
 import { AutomaticService } from './practice/automatic.service.js';
 import {
+  PracticeAutomaticFuturesController,
+  PracticeFuturesController,
+} from './practice/futures.controller.js';
+import { FuturesService } from './practice/futures.service.js';
+import {
   AdminPracticeSettingsController,
   PracticeAutomaticController,
   PracticeController,
@@ -114,6 +119,8 @@ export class AppModule {
         NotificationsController,
         PracticeController,
         PracticeAutomaticController,
+        PracticeFuturesController,
+        PracticeAutomaticFuturesController,
         AdminPracticeSettingsController,
         TestnetController,
         AdminTestnetSettingsController,
@@ -170,6 +177,7 @@ export class AppModule {
         AlertsRepository,
         PracticeRepository,
         PracticeService,
+        FuturesService,
         AutomaticService,
         TestnetRepository,
         TestnetService,

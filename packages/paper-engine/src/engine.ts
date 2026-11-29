@@ -1,6 +1,7 @@
 import { type FillFlag, MAX_OPEN_PRACTICE_ORDERS, type RefusalReason } from '@cip/contracts';
 import { dec, type Decimal } from '@cip/domain';
 import { bestPrice, isThin, opposite, type Part, take } from './book.js';
+import { DEFAULT_FUTURES_CONFIG, FuturesBook } from './futures.js';
 import { checkOrderRules, compareStreamIds } from './rules.js';
 import type {
   Book,
@@ -8,7 +9,9 @@ import type {
   EngineFill,
   EngineOptions,
   EngineOrder,
+  EnginePosition,
   FeeRates,
+  FuturesConfig,
   Health,
   InstrumentRules,
   LedgerEntry,
@@ -66,17 +69,44 @@ export function holdRate(fees: FeeRates): Decimal {
  *
  * Amounts are exact decimals, so balances never drift; a buy holds its limit value plus the higher
  * fee, so a fill never takes more than was held.
+ *
+ * Simulated futures accounts (Phase 18, ADR 029) are handed to a `FuturesBook`: every call for one
+ * goes there, and the spot paths below run as before.
  */
 export class PaperEngine {
   private readonly accounts = new Map<string, AccountState>();
   private readonly live = new Map<string, EngineOrder>();
   private seq = 0;
+  private readonly futures: FuturesBook;
 
-  constructor(private readonly opts: EngineOptions) {}
+  constructor(private readonly opts: EngineOptions) {
+    this.futures = new FuturesBook({
+      rules: opts.rules,
+      config: opts.futures ?? (() => DEFAULT_FUTURES_CONFIG),
+      fillId: opts.fillId,
+      nameId: opts.nameId ?? ((name) => name),
+      nextSeq: () => ++this.seq,
+      seenSeq: (seq) => {
+        this.seq = Math.max(this.seq, seq);
+      },
+      ...(opts.maxOpenOrders !== undefined ? { maxOpenOrders: opts.maxOpenOrders } : {}),
+    });
+  }
 
-  /** Loads accounts and their live orders (on start, or when the broker meets an account). */
-  load(accounts: readonly EngineAccount[], orders: readonly EngineOrder[] = []): void {
+  /**
+   * Loads accounts and their live orders (on start, or when the broker meets an account), and the
+   * open futures positions.
+   */
+  load(
+    accounts: readonly EngineAccount[],
+    orders: readonly EngineOrder[] = [],
+    positions: readonly EnginePosition[] = [],
+  ): void {
     for (const a of accounts) {
+      if (a.kind === 'futures') {
+        this.futures.loadAccount(a);
+        continue;
+      }
       this.accounts.set(a.id, {
         id: a.id,
         venue: a.venue,
@@ -87,16 +117,27 @@ export class PaperEngine {
     }
     for (const o of orders) {
       if (!LIVE.has(o.status)) continue;
+      if (this.futures.hasAccount(o.accountId)) {
+        this.futures.loadOrder(o);
+        continue;
+      }
       this.live.set(o.id, { ...o });
       this.seq = Math.max(this.seq, o.seq);
     }
+    this.futures.loadPositions(positions);
   }
 
   hasAccount(id: string): boolean {
-    return this.accounts.has(id);
+    return this.accounts.has(id) || this.futures.hasAccount(id);
+  }
+
+  /** Whether the account is a simulated futures account (ADR 029). */
+  isFutures(accountId: string): boolean {
+    return this.futures.hasAccount(accountId);
   }
 
   account(id: string): EngineAccount {
+    if (this.futures.hasAccount(id)) return this.futures.account(id);
     const a = this.mustAccount(id);
     return {
       id: a.id,
@@ -117,24 +158,42 @@ export class PaperEngine {
     return this.opts.fees(venue);
   }
 
+  /** The futures fees and maintenance margin rate, as the engine reads them (ADR 029). */
+  futuresConfig(): FuturesConfig {
+    return (this.opts.futures ?? (() => DEFAULT_FUTURES_CONFIG))();
+  }
+
+  /** A futures account's open position on a pair. */
+  position(accountId: string, instrumentId: string): EnginePosition | undefined {
+    return this.futures.position(accountId, instrumentId);
+  }
+
+  /** Every open futures position. */
+  openPositions(): EnginePosition[] {
+    return this.futures.openPositions();
+  }
+
   /** Whether the order is live: taken up and not finished. */
   isLive(orderId: string): boolean {
-    return this.live.has(orderId);
+    return this.live.has(orderId) || this.futures.isLive(orderId);
   }
 
   liveOrders(): EngineOrder[] {
-    return [...this.live.values()].map((o) => ({ ...o })).sort((a, b) => a.seq - b.seq);
+    return [...[...this.live.values()].map((o) => ({ ...o })), ...this.futures.liveOrders()].sort(
+      (a, b) => a.seq - b.seq,
+    );
   }
 
-  /** Whether a trade on the instrument may need the book: a live stop could trigger. */
+  /** Whether a trade on the instrument may need the book: a live stop could trigger, or a position be liquidated. */
   needsBook(instrumentId: string): boolean {
     for (const o of this.live.values())
       if (o.instrumentId === instrumentId && o.type === 'stop' && o.status === 'open') return true;
-    return false;
+    return this.futures.needsBook(instrumentId);
   }
 
   /** Takes up an order the api accepted, with its attached stop and target. */
   place(o: NewOrder, ctx: { now: number; health: Health; book: Book | null; lastTrade: string }): Outputs {
+    if (this.futures.hasAccount(o.accountId)) return this.futures.place(o, ctx);
     const ch = new Changes();
     const account = this.mustAccount(o.accountId);
     const order: EngineOrder = {
@@ -239,6 +298,7 @@ export class PaperEngine {
 
   /** Cancels what is left of an order. Cancelling a stop or a target cancels its pair. */
   cancel(orderId: string): Outputs {
+    if (this.futures.isLive(orderId)) return this.futures.cancel(orderId);
     const ch = new Changes();
     const order = this.live.get(orderId);
     if (!order) return ch.outputs();
@@ -257,9 +317,11 @@ export class PaperEngine {
 
   /**
    * Starts the account's next period: its live orders are cancelled, and its balances start again
-   * at `starting`. Earlier periods keep their history.
+   * at `starting`. Earlier periods keep their history. A futures account's open positions end at
+   * no result, dated `at`.
    */
-  reset(accountId: string, starting: Readonly<Record<string, string>>): Outputs {
+  reset(accountId: string, starting: Readonly<Record<string, string>>, at = 0): Outputs {
+    if (this.futures.hasAccount(accountId)) return this.futures.reset(accountId, starting, at);
     const ch = new Changes();
     const account = this.mustAccount(accountId);
     for (const { id } of this.liveOrders()) {
@@ -277,8 +339,24 @@ export class PaperEngine {
     return ch.outputs();
   }
 
-  /** Applies one live trade to the instrument's resting orders and stops. */
+  /**
+   * Applies one live trade to the instrument's resting orders and stops, the spot accounts' first,
+   * then the futures accounts' (liquidations included).
+   */
   trade(t: Trade, ctx: { health: Health; book: Book | null }): Outputs {
+    const spot = this.spotTrade(t, ctx);
+    const futures = this.futures.trade(t, ctx);
+    if (!futures.orders.length && !futures.fills.length && !futures.ledger.length && !futures.positions)
+      return spot;
+    return {
+      orders: [...spot.orders, ...futures.orders],
+      fills: [...spot.fills, ...futures.fills],
+      ledger: [...spot.ledger, ...futures.ledger],
+      ...(futures.positions ? { positions: futures.positions } : {}),
+    };
+  }
+
+  private spotTrade(t: Trade, ctx: { health: Health; book: Book | null }): Outputs {
     const ch = new Changes();
     if (ctx.health !== 'ok') return ch.outputs();
     const candidates = [...this.live.values()].filter(

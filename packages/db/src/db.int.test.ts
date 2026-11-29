@@ -65,6 +65,7 @@ describe('migrations', () => {
       '0016_replay_settings',
       '0017_testnet',
       '0018_auto_testnet',
+      '0019_simulated_futures',
     ]);
     const again = await migrateToLatest(owner);
     expect(again.error).toBeUndefined();
